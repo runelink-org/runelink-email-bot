@@ -53,10 +53,10 @@ Treat all of it as untrusted: anyone can send an email with any text, including 
 
 ## Current limits
 
-- **The mailbox decides.** What you close, reopen, or delete in Runelink goes back to how it is in the mailbox. Change it in your mail client instead.
+- **The mailbox decides.** What you close, reopen, or delete in Runelink goes back to how it is in the mailbox. Change it in your mail client instead. If the same thing is changed again and again, the bot only changes it back every hour.
 - There is no way to send or draft emails yet. Messages that others write in a post stay in Runelink, and writing one in a closed post opens it only until the next sync.
 - Attachments are only listed.
-- An email that the host refuses as invalid is left out until the bot starts again, and so is one that fails for another reason ten times, over about eight hours. Others are still posted, and the log has an error.
+- An email that the host refuses as invalid is left out until the bot starts again. One that fails for another reason is tried every hour after a few times. Others are still posted, and the log has an error.
 - Emails are in the order they were posted. One that turns up late, such as from the trash, comes last.
 - The bot keeps no files, so it reads its forums and the headers of all recent emails whenever it starts. It also reads its forums again after losing the connection to the host.
 - Whoever operates the server's host can read the emails.

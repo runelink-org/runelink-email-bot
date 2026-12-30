@@ -23,7 +23,7 @@ use crate::{
     index::{EmailId, Identity, Index, read_messages},
     parse,
     sender::{self, Origin},
-    sync::{Mail, Pending},
+    sync::{Mail, Pending, Repeats},
 };
 
 /// How much earlier an email must have been in no folder already to count as
@@ -40,6 +40,15 @@ const SUSPICIOUS_LOSS: usize = 10;
 
 /// How often an email can be posted again after its message was deleted.
 const MAX_GENERATIONS: u32 = 100;
+
+/// What a post shows of the mailbox.
+#[derive(Default, PartialEq)]
+pub struct PostState {
+    is_closed: bool,
+    /// The folders that its emails are in.
+    labels: Vec<String>,
+    unread: usize,
+}
 
 /// The bot's side of a mailbox, while it is signed in.
 pub struct Forum {
@@ -73,7 +82,11 @@ impl Forum {
         let mut emails = mail
             .pending
             .iter()
-            .filter(|(_, pending)| pending.is_due())
+            .filter(|(id, pending)| {
+                !pending.is_refused
+                    && pending.tries.is_due()
+                    && mail.posted.get(*id).is_none_or(Repeats::is_due)
+            })
             .filter_map(|(id, pending)| {
                 let location = locations.get(&**id)?;
                 let is_sent = folders.iter().any(|folder| {
@@ -101,11 +114,11 @@ impl Forum {
             let Some(pending) = mail.pending.get_mut(&id) else {
                 continue;
             };
-            pending.start_try();
-            if !pending.is_due() {
+            pending.tries.add();
+            if !pending.tries.is_due() {
                 log::warn!(
                     "Posting the email of {} that arrived at {} failed several \
-                     times. If it fails again, others go first",
+                     times. If it fails again, it has to wait",
                     config.address,
                     pending.received_at
                 );
@@ -114,15 +127,13 @@ impl Forum {
                 Ok(()) => {
                     count += 1;
                     mail.pending.remove(&id);
+                    mail.posted.entry(id).or_default().add();
                 }
                 // One that can't be posted doesn't hold up the others
                 Err(error) if error.is_isolated() => {
-                    if error.refusal() == Some(&HostErrorKind::BadRequest) {
-                        pending.give_up();
-                    } else {
-                        pending.postpone();
-                    }
-                    let next = if pending.is_given_up() {
+                    pending.is_refused =
+                        error.refusal() == Some(&HostErrorKind::BadRequest);
+                    let next = if pending.is_refused {
                         "It is left out until the bot starts again"
                     } else {
                         "It is tried again later"
@@ -449,25 +460,22 @@ impl Forum {
     }
 
     /// Close the posts of chains that aren't in the inbox and open the others,
-    /// and note which folders they are in, as labels, and how many emails are
-    /// unread.
+    /// and note which folders they are in, and how many emails are unread.
     pub async fn update_posts(
         &mut self,
-        mail: &Mail,
+        mail: &mut Mail,
         folders: &[Folder],
     ) -> HostResult<()> {
-        let locations = mail.locations();
-        let may_miss_emails = mail.may_miss_emails();
-        let thread_ids = self.index.chains.keys().copied().collect::<Vec<_>>();
-        for thread_id in thread_ids {
+        for (thread_id, state) in self.post_states(mail, folders) {
+            if let Some((last, repeats)) = mail.updated.get(&thread_id)
+                && *last == state
+                && !repeats.is_due()
+            {
+                continue;
+            }
             // Once more if the post changed since it was read
             for _ in 0..2 {
-                let Some(update) = self.post_update(
-                    thread_id,
-                    &locations,
-                    folders,
-                    may_miss_emails,
-                ) else {
+                let Some(update) = self.post_update(thread_id, &state) else {
                     break;
                 };
                 let thread_ref =
@@ -483,6 +491,12 @@ impl Forum {
                 match updated {
                     Ok(thread) => {
                         self.index.insert_thread(thread);
+                        let (last, repeats) =
+                            mail.updated.entry(thread_id).or_default();
+                        if *last != state {
+                            (*last, *repeats) = (state, Repeats::default());
+                        }
+                        repeats.add();
                         break;
                     }
                     Err(error) => match error.refusal() {
@@ -507,55 +521,69 @@ impl Forum {
         Ok(())
     }
 
-    /// What has to change about a post for it to be as in the mailbox.
+    /// How all posts should be, as in the mailbox.
+    fn post_states(
+        &self,
+        mail: &Mail,
+        folders: &[Folder],
+    ) -> Vec<(ServerThreadId, PostState)> {
+        let locations = mail.locations();
+        let states = self.index.chains.iter().map(|(thread_id, chain)| {
+            let found = chain
+                .emails
+                .iter()
+                .filter_map(|id| locations.get(&**id))
+                .collect::<Vec<_>>();
+            let is_in = |folder: &&Folder| {
+                found.iter().any(|it| it.folders.contains(&*folder.name))
+            };
+            let is_in_inbox = folders
+                .iter()
+                .filter(|folder| folder.kind == FolderKind::Inbox)
+                .any(|folder| is_in(&folder));
+            // An email that can't be read may be in the inbox
+            let may_close =
+                chain.thread.is_archived() || !mail.may_miss_emails();
+            let mut labels = folders
+                .iter()
+                .filter(|folder| folder.kind != FolderKind::All)
+                .filter(is_in)
+                .map(|folder| folder.title.clone())
+                .collect::<Vec<_>>();
+            labels.sort_unstable();
+            let state = PostState {
+                is_closed: !is_in_inbox && may_close,
+                labels,
+                unread: found.iter().filter(|it| !it.seen).count(),
+            };
+            (*thread_id, state)
+        });
+        states.collect()
+    }
+
+    /// What has to change about a post, if anything.
     fn post_update(
         &self,
         thread_id: ServerThreadId,
-        locations: &HashMap<&str, crate::sync::Location<'_>>,
-        folders: &[Folder],
-        may_miss_emails: bool,
+        state: &PostState,
     ) -> Option<ServerThreadUpdate> {
         let chain = self.index.chains.get(&thread_id)?;
         let thread = &chain.thread;
-        let found = chain
-            .emails
-            .iter()
-            .filter_map(|id| locations.get(&**id))
-            .collect::<Vec<_>>();
-        let is_in = |folder: &&Folder| {
-            found.iter().any(|it| it.folders.contains(&*folder.name))
-        };
-        let is_in_inbox = folders
-            .iter()
-            .filter(|folder| folder.kind == FolderKind::Inbox)
-            .any(|folder| is_in(&folder));
-        // An email that can't be read may be in the inbox
-        let archived =
-            !is_in_inbox && (thread.is_archived() || !may_miss_emails);
-        let mut titles = folders
-            .iter()
-            .filter(|folder| folder.kind != FolderKind::All)
-            .filter(is_in)
-            .map(|folder| &*folder.title)
-            .collect::<Vec<_>>();
-        titles.sort_unstable();
         let mut email = chain.metadata();
-        email.insert("labels".into(), json!(titles));
-        email.insert(
-            "unread".into(),
-            json!(found.iter().filter(|it| !it.seen).count()),
-        );
+        email.insert("labels".into(), json!(state.labels));
+        email.insert("unread".into(), json!(state.unread));
         let mut metadata = thread.metadata.clone().unwrap_or_default();
         metadata.insert("email".into(), email.into());
         let is_same = thread.metadata.as_ref() == Some(&metadata);
-        if is_same && thread.is_archived() == archived {
+        let is_closed = thread.is_archived();
+        if is_same && is_closed == state.is_closed {
             return None;
         }
         Some(ServerThreadUpdate {
             expected_updated_at: thread.updated_at,
             title: None,
             metadata: (!is_same).then_some(Some(metadata)),
-            archived: (thread.is_archived() != archived).then_some(archived),
+            archived: (is_closed != state.is_closed).then_some(state.is_closed),
         })
     }
 

@@ -6,6 +6,7 @@ use std::{
 };
 
 use async_imap::error::Error;
+use runelink_types::ServerThreadId;
 use time::{Date, OffsetDateTime};
 
 use crate::{
@@ -15,6 +16,7 @@ use crate::{
     },
     index::{EmailId, Index},
     parse::{self, Email},
+    post::PostState,
 };
 
 /// How many emails' headers to read at once.
@@ -26,14 +28,12 @@ const LEFT_OUT_FOR: Duration = Duration::from_secs(60 * 60);
 /// it may have been moved there.
 const BLOCKS_DELETING_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// How often to try to post an email, which takes about eight hours, until the
-/// bot starts again.
-const MAX_TRIES: u32 = 10;
-/// How often in a row an email is tried before those after it if the connection
-/// ends each time.
-const TRIES_IN_ORDER: u32 = 3;
-/// Doubled for each try.
-const RETRY_DELAY: Duration = Duration::from_secs(30);
+/// How often to do something for an email or post right away. After that, it has
+/// to wait each time.
+const QUICK_TRIES: u32 = 3;
+const RETRY_DELAY: Duration = Duration::from_secs(60 * 60);
+/// How long nothing has to happen for the next time to be the first again.
+const CALM_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// A folder, or an email in it by the validity of its UID and the UID.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -60,61 +60,40 @@ struct Copy {
     seen: bool,
 }
 
+/// Counts how often something was done for the same email or post, to do it less
+/// often if it doesn't help.
+#[derive(Default)]
+pub struct Repeats {
+    count: u32,
+    last: Option<Instant>,
+}
+
+impl Repeats {
+    pub fn is_due(&self) -> bool {
+        self.count < QUICK_TRIES
+            || self.last.is_none_or(|last| last.elapsed() >= RETRY_DELAY)
+    }
+
+    pub fn add(&mut self) {
+        if self.last.is_some_and(|last| last.elapsed() >= CALM_AFTER) {
+            self.count = 0;
+        }
+        self.count += 1;
+        self.last = Some(Instant::now());
+    }
+}
+
 /// An email that has no message yet.
 pub struct Pending {
     pub fingerprint: String,
     pub received_at: OffsetDateTime,
     pub email: Email,
-    tries: u32,
-    /// Posting it is left out until then.
-    retry_at: Option<Instant>,
-}
-
-impl Pending {
-    fn new(
-        fingerprint: String,
-        received_at: OffsetDateTime,
-        email: Email,
-    ) -> Self {
-        Self {
-            fingerprint,
-            received_at,
-            email,
-            tries: 0,
-            retry_at: None,
-        }
-    }
-
-    /// Whether to try to post it now.
-    pub fn is_due(&self) -> bool {
-        !self.is_given_up()
-            && self.retry_at.is_none_or(|time| time <= Instant::now())
-    }
-
-    pub fn is_given_up(&self) -> bool {
-        self.tries >= MAX_TRIES
-    }
-
-    /// Count a try before it starts, since it may end with the connection. One
-    /// that this happens to again and again may be the cause, so it no longer
+    /// Counted before each starts, since it may end with the connection. If that
+    /// happens again and again, the email may be the cause, so it no longer
     /// holds up others.
-    pub fn start_try(&mut self) {
-        self.tries += 1;
-        if self.tries >= TRIES_IN_ORDER {
-            self.postpone();
-        }
-    }
-
-    /// Wait longer after each try.
-    pub fn postpone(&mut self) {
-        let delay = RETRY_DELAY * 2u32.pow(self.tries.min(MAX_TRIES));
-        self.retry_at = Some(Instant::now() + delay);
-    }
-
-    /// Don't try again, since the host would refuse it again.
-    pub fn give_up(&mut self) {
-        self.tries = MAX_TRIES;
-    }
+    pub tries: Repeats,
+    /// Whether the host refused it as invalid, which it would do again.
+    pub is_refused: bool,
 }
 
 /// Where an email is.
@@ -131,6 +110,11 @@ pub struct Mail {
     /// By [`parse::fingerprint`], including those of further copies.
     ids: HashMap<String, EmailId>,
     pub pending: HashMap<EmailId, Pending>,
+    /// How often emails were posted, since others may keep deleting them.
+    pub posted: HashMap<EmailId, Repeats>,
+    /// The last update of each post, and how often it was made, since others
+    /// may keep undoing it.
+    pub updated: HashMap<ServerThreadId, (PostState, Repeats)>,
     unreadable: HashMap<Place, Unreadable>,
     /// Whether to read emails one by one, to find one that can't be read.
     is_careful: bool,
@@ -328,8 +312,12 @@ impl Mail {
         let id = parse::hex(&parse::text_hash(&email, &fingerprint));
         self.ids.insert(fingerprint_text.clone(), id.clone());
         if !index.emails.contains_key(&id) {
-            self.pending.entry(id.clone()).or_insert_with(|| {
-                Pending::new(fingerprint_text, received_at, email)
+            self.pending.entry(id.clone()).or_insert_with(|| Pending {
+                fingerprint: fingerprint_text,
+                received_at,
+                email,
+                tries: Repeats::default(),
+                is_refused: false,
             });
         }
         Ok(id)
@@ -405,35 +393,24 @@ impl std::fmt::Display for Place {
 mod tests {
     use super::*;
 
-    fn pending() -> Pending {
-        let email = parse::parse(b"From: a@b.c\n\nHi", false, None);
-        Pending::new("a".into(), OffsetDateTime::UNIX_EPOCH, email)
-    }
-
     #[test]
-    fn emails_are_not_tried_forever() {
-        // One that a lost connection interrupts keeps its place at first
-        let mut email = pending();
-        for _ in 1..TRIES_IN_ORDER {
-            email.start_try();
-            assert!(email.is_due());
+    fn repeats_slow_down() {
+        let mut repeats = Repeats::default();
+        let pass = |repeats: &mut Repeats, time| {
+            repeats.last = Instant::now().checked_sub(time);
+        };
+        for _ in 0..QUICK_TRIES {
+            assert!(repeats.is_due());
+            repeats.add();
         }
-        email.start_try();
-        assert!(!email.is_due() && !email.is_given_up());
-
-        let mut email = pending();
-        for _ in 0..MAX_TRIES {
-            assert!(email.is_due());
-            email.start_try();
-            email.postpone();
-            assert!(!email.is_due());
-            email.retry_at = Some(Instant::now());
+        for _ in 0..5 {
+            assert!(!repeats.is_due());
+            pass(&mut repeats, RETRY_DELAY);
+            assert!(repeats.is_due());
+            repeats.add();
         }
-        assert!(email.is_given_up() && !email.is_due());
-
-        let mut email = pending();
-        email.start_try();
-        email.give_up();
-        assert!(!email.is_due());
+        pass(&mut repeats, CALM_AFTER);
+        repeats.add();
+        assert!(repeats.is_due());
     }
 }
