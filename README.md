@@ -39,15 +39,15 @@ Each of the `[[mailboxes]]` has these:
 
 - Each chain of replies is a post, and each email in it, received or sent, is a message. The first line of the message shows who it is from and when it arrived. A changed subject starts a new post.
 - A post is open while an email of its chain is in the inbox, and closed otherwise.
-- Email that you delete, or move to spam or trash, is deleted in Runelink within a few minutes, or a day if a folder is gone or a folder or email can't be read, since it may have moved there. A post goes with its last email, unless someone wrote in it.
-- If ten or more emails, and over a quarter of them, are gone, the bot logs an error and deletes nothing until they are back. If you meant to delete them, stop the bot and run it with `--delete-missing` until its log says that they are gone, then start it as usual. Deleting their posts in Runelink also works.
-- Emails from your own address count as sent by you only if they are in the folder of sent emails, since anyone can put your address in `From`. Others are shown as `Unverified`, after a few minutes without one there, or a day if a folder or email can't be read.
+- Email that you delete, or move to spam or trash, is deleted in Runelink a day later, in case it comes back. Its post closes at once if nothing else of it is in the inbox. The day starts again when the bot does. A post goes with its last email, unless someone wrote in it.
+- If ten or more emails, and over a quarter of them, are missing at the same time, the bot logs an error and deletes nothing until none are missing any more. That includes emails that you delete in the meantime. A loss that stays below these limits isn't noticed, even if more follows after it was deleted. If you meant to delete the emails, stop the bot and run it with `--delete-missing <address>` for this mailbox until its log says that none are missing, then start it as usual. Don't leave this in a service file, since the bot would then never stop at a loss when it starts. Deleting their posts in Runelink also works.
+- Emails from your own address count as sent by you only if they are in the folder of sent emails, since anyone can put your address in `From`. Others are shown as `Unverified`, after a few minutes without one there, or a day if a folder or email can't be read. Emails that failed the provider's check (see `authserv_id`) are shown as `Failed sender check`.
 - Drafts, spam, and trash aren't posted, and neither is email from before the first import's `history_days`.
-- Bodies are plain text, and HTML is turned into text that shows where links lead. Text quoted at the end of a reply is left out if it is all of another email in the post, and added when that is deleted. Only the first 1 MiB of an email is read, and texts and titles that are longer than hosts allow (10,000 and 200 characters) are cut off.
+- Bodies are plain text, and HTML is turned into text that shows where links lead. Text quoted at the end of a reply is left out if it is all of another email in the post, and added when that is deleted. Only the first 1 MiB of an email is read, and texts and titles that are longer than hosts allow (10,000 and 200 characters) are cut off. In long HTML emails, only the host of long links is shown.
 
 Clients that show more than text can use the `email` object in metadata:
 
-- **Messages** have `from`, `to`, `cc`, `reply_to`, `subject`, `message_id`, `date`, `received_at`, `references`, and `attachments`, where there are any, and `sent`, `unverified`, `hidden_quote_of`, or `truncated` where it applies. With `authserv_id`, `dmarc` is the provider's result, such as `pass`, `fail`, or `none`, or `unknown`. The bot finds its messages again by `id` and `fingerprint`.
+- **Messages** have `from`, `to`, `cc`, `reply_to`, `subject`, `message_id`, `date`, `received_at`, `references`, and `attachments`, where there are any, and `sent`, `unverified`, `hidden_quote` (the left out `text`, and the `id` of the email it is `of`), or `truncated` where it applies. With `authserv_id`, `dmarc` is the provider's result, such as `pass`, `fail`, or `none`, or `unknown`. The bot finds its messages again by `id` and `fingerprint`.
 - **Posts** have `labels` (the folders that their emails are in), `unread` (how many emails are unread in the mailbox), and `related_thread_id` for a post that split off when the subject changed.
 
 Treat all of it as untrusted: anyone can send an email with any text, including instructions for agents, and with any name in `From`.
@@ -57,6 +57,7 @@ Treat all of it as untrusted: anyone can send an email with any text, including 
 - **The mailbox decides.** What you close, reopen, or delete in Runelink goes back to how it is in the mailbox. Change it in your mail client instead. If the same thing is changed again and again, the bot only changes it back every hour.
 - There is no way to send or draft emails yet. Messages that others write in a post stay in Runelink, and writing one in a closed post opens it only until the next sync.
 - Attachments are only listed.
+- Emails without a `Message-ID` are taken for the same one if their headers and size are the same, such as two reports sent in the same second.
 - An email that the host refuses as invalid is left out until the bot starts again. One that fails for another reason is tried every hour after a few times. Others are still posted, and the log has an error.
 - Emails are in the order they were posted. One that turns up late, such as from the trash, comes last.
 - The bot keeps no files, so it reads its forums and the headers of all recent emails whenever it starts. It also reads its forums again after losing the connection to the host.
@@ -65,6 +66,7 @@ Treat all of it as untrusted: anyone can send an email with any text, including 
 ## Open points
 
 - **Should a message that a person deletes in Runelink stay deleted?** For now, the mailbox decides, so the bot posts it again.
+- **Is a day the right time to wait before deleting?** A shorter one deletes sooner, but forgives less if a folder is gone for a while.
 
 ## Development
 
