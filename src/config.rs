@@ -3,6 +3,7 @@
 use std::{
     collections::HashSet,
     fmt, fs,
+    io::Read,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -130,10 +131,8 @@ pub fn read(path: &Path) -> Result<Config, String> {
 
 /// Paths in the settings are relative to `dir`.
 fn parse(text: &str, dir: &Path) -> Result<Config, String> {
-    // The whole error would show lines of the file, which may have a password
-    // that someone put there
     let file = toml::from_str::<FileConfig>(text)
-        .map_err(|error| error.message().to_string())?;
+        .map_err(|error| describe(&error, text))?;
     let host =
         Host::parse(&file.host).map_err(|_| "host isn't a Runelink host")?;
     if file.insecure && !is_this_machine(host_name(&host)) {
@@ -154,6 +153,9 @@ fn parse(text: &str, dir: &Path) -> Result<Config, String> {
         .into_iter()
         .map(|mailbox| {
             let address = mailbox.address.trim().to_lowercase();
+            if !address.contains('@') {
+                return Err("an address isn't an email address".into());
+            }
             if !known.insert(address.clone()) {
                 // It would be synced twice
                 return Err(format!("{address} is listed twice"));
@@ -171,6 +173,22 @@ fn parse(text: &str, dir: &Path) -> Result<Config, String> {
         return Err("it has no mailboxes".into());
     }
     Ok(Config { account, mailboxes })
+}
+
+/// Say what is wrong with the file without showing any values, since someone may
+/// have put a password in the wrong place.
+fn describe(error: &toml::de::Error, text: &str) -> String {
+    let start = error.span().map_or(0, |span| span.start);
+    let line = text.bytes().take(start).filter(|b| *b == b'\n').count() + 1;
+    let message = error.message();
+    let has_only_names = ["unknown field", "missing field", "duplicate"]
+        .iter()
+        .any(|known| message.starts_with(known));
+    if has_only_names {
+        format!("line {line}: {message}")
+    } else {
+        format!("line {line} can't be read, or has the wrong kind of value")
+    }
 }
 
 impl FileMailbox {
@@ -212,10 +230,9 @@ impl FileMailbox {
             return Err("authserv_id must be a name".into());
         }
         Ok(MailboxConfig {
-            server_ref: self
-                .server
-                .parse()
-                .map_err(|error| format!("server: {error}"))?,
+            server_ref: self.server.parse().map_err(
+                |_| "server must be an ID and a host, as in <id>@<host>",
+            )?,
             history_days: self.history_days.unwrap_or(DEFAULT_HISTORY_DAYS),
             authserv_id,
             folders: self.folders,
@@ -259,14 +276,12 @@ fn secret(
 ) -> Result<Secret, String> {
     let value = match (file, env) {
         (Some(file), None) => {
-            let path = dir.join(file);
-            warn_if_shared(&path);
-            fs::read_to_string(&path).map_err(|error| {
-                format!("{name}_file: can't read {}: {error}", path.display())
-            })?
+            // Without its name, in case that is the secret itself
+            read_secret(&dir.join(file))
+                .map_err(|error| format!("{name}_file: {error}"))?
         }
         (None, Some(env)) => std::env::var(&env)
-            .map_err(|_| format!("{name}_env: {env} isn't set"))?,
+            .map_err(|_| format!("{name}_env: this variable isn't set"))?,
         _ => return Err(format!("set either {name}_file or {name}_env")),
     };
     let value = value.trim_end_matches(['\r', '\n']);
@@ -276,19 +291,21 @@ fn secret(
     Ok(Secret(value.into()))
 }
 
-fn warn_if_shared(path: &Path) {
+fn read_secret(path: &Path) -> Result<String, String> {
+    let describe = |error| format!("can't read this file: {error}");
+    let mut file = fs::File::open(path).map_err(describe)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if fs::metadata(path)
-            .is_ok_and(|metadata| metadata.permissions().mode() & 0o077 != 0)
-        {
-            log::warn!(
-                "Other users of this machine may read {}. Use chmod 600",
-                path.display()
-            );
+        let mode = file.metadata().map_err(describe)?.permissions().mode();
+        // A group can be meant to, as with secrets that systemd passes on
+        if mode & 0o007 != 0 {
+            return Err("every user can access this file. Use chmod 600".into());
         }
     }
+    let mut secret = String::new();
+    file.read_to_string(&mut secret).map_err(describe)?;
+    Ok(secret)
 }
 
 fn host_name(host: &Host) -> &str {
@@ -373,8 +390,53 @@ mod tests {
     }
 
     #[test]
-    fn errors_leave_out_the_text_of_the_file() {
-        let error = parse_with("password = \"hunter2", "").unwrap_err();
-        assert!(!error.contains("hunter2"), "{error}");
+    fn errors_leave_out_what_may_be_a_secret() {
+        let mailbox = |settings: &str| {
+            format!(
+                "[[mailboxes]]\naddress = \"a@gmail.com\"\n\
+                 server = \"{SERVER}\"\n{settings}"
+            )
+        };
+        for (top, mailboxes, expected) in [
+            ("password = \"hunter2", String::new(), "line 3"),
+            ("insecure = \"hunter2\"", String::new(), "line 3"),
+            ("", mailbox("password_env = \"hunter2\""), "password_env"),
+            ("", mailbox("password_file = \"hunter2\""), "password_file"),
+            ("", mailbox("password = \"hunter2\""), "line 7"),
+            (
+                "",
+                "[[mailboxes]]\naddress = \"hunter2\"\nSECRET".into(),
+                "address",
+            ),
+            (
+                "",
+                "[[mailboxes]]\naddress = \"a@gmail.com\"\n\
+                 server = \"hunter2\"\npassword_env = \"PATH\""
+                    .into(),
+                "server",
+            ),
+        ] {
+            let error = parse_with(top, &mailboxes).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+            assert!(!error.contains("hunter2"), "{error}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secrets_that_everyone_can_read_are_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let name = format!("runelink-email-bot-test-{}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        fs::write(&path, "secret\n").unwrap();
+        let read = |mode| {
+            let permissions = fs::Permissions::from_mode(mode);
+            fs::set_permissions(&path, permissions).unwrap();
+            read_secret(&path)
+        };
+        assert_eq!(read(0o600).unwrap(), "secret\n");
+        assert!(read(0o640).is_ok());
+        assert!(read(0o644).unwrap_err().contains("chmod"));
+        fs::remove_file(&path).unwrap();
     }
 }
