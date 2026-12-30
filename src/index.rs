@@ -329,19 +329,20 @@ impl Index {
             .filter_map(|id| self.emails.get_key_value(id))
     }
 
-    /// The message of a post's email with an ID that can be replied to.
+    /// The message of a post's email with an ID that can be replied to. If
+    /// several have the ID, as with forged ones, it isn't clear which is meant.
     pub fn find_parent(
         &self,
         thread_id: ServerThreadId,
         header_id: &str,
     ) -> Option<MessageId> {
-        self.emails_of(thread_id)
-            .find(|(_, email)| {
-                // The starter message is in the forum's text channel
-                !email.is_starter
-                    && email.header_id.as_deref() == Some(header_id)
-            })
-            .map(|(_, email)| email.message_ref.id)
+        let mut found = self
+            .emails_of(thread_id)
+            .map(|(_, email)| email)
+            .filter(|email| email.header_id.as_deref() == Some(header_id));
+        let email = found.next().filter(|_| found.next().is_none())?;
+        // The starter message is in the forum's text channel
+        (!email.is_starter).then_some(email.message_ref.id)
     }
 
     /// The texts of a post's last emails, with what they quote.
