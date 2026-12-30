@@ -294,6 +294,18 @@ fn body(message: &mail_parser::Message, is_cut_off: bool) -> (String, bool) {
     fit(text, MAX_BODY_CHARS, is_all && !is_cut_off)
 }
 
+/// Add text that was left out from the end of a message, returning whether some
+/// of it is missing since it is too long.
+pub fn restore_text(message: &str, text: &str) -> (String, bool) {
+    let max_chars = MAX_MESSAGE_CHARS - MISSING_TEXT.len();
+    let quote = text.lines().map(|line| format!("\n> {line}"));
+    fit(
+        message.to_string() + &quote.collect::<String>(),
+        max_chars,
+        true,
+    )
+}
+
 /// Cut off a text that is too long, and say in it if some is missing, returning
 /// whether that is so.
 fn fit(text: String, max_chars: usize, is_all: bool) -> (String, bool) {
@@ -572,11 +584,10 @@ pub fn base_subject(subject: &str) -> String {
     }
 }
 
-/// Where the text that a reply quotes at its end starts, if another email of
-/// its chain starts with all of it, along with which of `others` that is. If
-/// only a part is quoted, which part says something. `others` have those with
-/// what they quote. Lines that introduce the quote stay, since nothing else has
-/// them.
+/// Where the text that a reply quotes at its end starts, if that is another
+/// whole email of its chain, along with which of `others` that is. If only a
+/// part is quoted, which part says something. `others` have those with what they
+/// quote. Lines that introduce the quote stay, since nothing else has them.
 pub fn known_quote(body: &str, others: &[String]) -> Option<(usize, usize)> {
     let mut offset = 0;
     let lines = body
@@ -584,7 +595,7 @@ pub fn known_quote(body: &str, others: &[String]) -> Option<(usize, usize)> {
         .map(|line| {
             let start = offset;
             offset += line.len();
-            (start, line.trim_start_matches(['*', ' ']).trim_end())
+            (start, line.trim_start_matches(['\\', '*', ' ']).trim_end())
         })
         .collect::<Vec<_>>();
     let marked = lines
@@ -599,13 +610,18 @@ pub fn known_quote(body: &str, others: &[String]) -> Option<(usize, usize)> {
                 .find(|index| lines[*index].1.starts_with("Subject:"))
         })
         .map(|subject| subject + 1);
-    // Clients break lines differently, but keep the words
+    // Clients break lines differently, but keep the words. Some are only escaped
+    // at the start of a line.
     let words = |text: &str| {
         text.lines()
             .flat_map(|line| {
                 line.trim_start_matches(['>', ' ']).split_whitespace()
             })
-            .fold(String::from(" "), |words, word| words + word + " ")
+            .map(|word| {
+                word.strip_prefix("\\#")
+                    .map_or(word.into(), |it| format!("#{it}"))
+            })
+            .collect::<Vec<_>>()
     };
     let others = others.iter().map(|it| words(it)).collect::<Vec<_>>();
     // Some clients introduce it in the quote
@@ -615,10 +631,8 @@ pub fn known_quote(body: &str, others: &[String]) -> Option<(usize, usize)> {
         .take(count)
         .find_map(|(start, _)| {
             let quote = words(&body[*start..]);
-            let other = (quote != " ").then(|| {
-                others.iter().position(|it| it.starts_with(&quote))
-            })??;
-            Some((*start, other))
+            let other = others.iter().position(|it| *it == quote)?;
+            (!quote.is_empty()).then_some((*start, other))
         })
         .filter(|(start, _)| !body[..*start].trim().is_empty())
 }
@@ -792,6 +806,20 @@ mod tests {
     }
 
     #[test]
+    fn left_out_text_can_be_restored() {
+        let others = ["Hi\n\nthere".to_string()];
+        let body = "Ok\nAlice wrote:\n> Hi\n>\n> there";
+        let (start, _) = known_quote(body, &others).unwrap();
+        let (restored, is_cut_off) =
+            restore_text(body[..start].trim_end(), &others[0]);
+        assert_eq!(restored, "Ok\nAlice wrote:\n> Hi\n> \n> there");
+        assert!(!is_cut_off);
+        let (restored, is_cut_off) = restore_text("a", &"b".repeat(20_000));
+        assert_eq!(restored.chars().count(), MAX_MESSAGE_CHARS);
+        assert!(is_cut_off);
+    }
+
+    #[test]
     fn hostile_emails_are_read_in_bounds() {
         let many = (0..5_000)
             .map(|n| format!("\"{}\" <{n}@example.com>", "n".repeat(100)))
@@ -923,8 +951,8 @@ mod tests {
                 "Ok\n\n> On 30 Nov 2026, at 9:00, Bob wrote:",
             ),
             (
-                "Ok\n\nFrom: A\nSent: Monday\nTo: B\nSubject: Re: Cost\n\nThe \
-                 price is 500.\nCan you pay that?",
+                "Ok\n\nFrom: A\nSent: Monday\nTo: B\nSubject: Re: Cost\n\nWhat \
+                 does it\ncost?",
                 "Ok\n\nFrom: A\nSent: Monday\nTo: B\nSubject: Re: Cost",
             ),
         ] {
@@ -941,6 +969,8 @@ mod tests {
             "Ok\nFrom: A\nTo: B\nSubject: Cost\n\nCan you pay that?\nNo\nCost",
             // Only a part
             "I can do this:\n> pay that?",
+            "Ok\nAlice wrote:\n> The price is 500.",
+            "Ok\nAlice wrote:\n> The price is 500. Can you pay that?",
             // Not a quote, or nothing else
             "What does it cost?",
             "Ok\nWhat does it cost?",

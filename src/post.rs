@@ -1,15 +1,16 @@
 //! Posts emails, and keeps the posts as the mailbox has them.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
 use runelink_client::ws::HostErrorKind;
 use runelink_types::{
     ClientWsReply, ClientWsRequest, Message, MessageIdempotencyKey, MessageRef,
-    NewMessage, NewServerThread, ServerChannel, ServerChannelRef, ServerThread,
-    ServerThreadId, ServerThreadRef, ServerThreadUpdate, metadata::Metadata,
+    MessageUpdate, NewMessage, NewServerThread, ServerChannel,
+    ServerChannelRef, ServerThread, ServerThreadId, ServerThreadRef,
+    ServerThreadUpdate, metadata::Metadata,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -19,7 +20,7 @@ use crate::{
     config::MailboxConfig,
     host::{Host, HostError, HostResult, MAX_TITLE_CHARS, request},
     imap::{Folder, FolderKind},
-    index::{EmailId, Identity, Index},
+    index::{EmailId, Identity, Index, read_messages},
     parse,
     sender::{self, Origin},
     sync::{Mail, Pending},
@@ -367,12 +368,21 @@ impl Forum {
         let Some(thread) = self.get_thread(thread_id).await? else {
             return Ok(());
         };
-        let emails = self.index.emails_of(thread_id);
-        let (starters, replies): (Vec<_>, Vec<_>) =
-            emails.partition(|(_, email)| email.is_starter);
-        let is_all = starters.len() + replies.len() == message_refs.len();
-        // Unless someone wrote in it
-        if is_all && thread.message_count as usize <= replies.len() {
+        let gone = message_refs
+            .iter()
+            .map(|message_ref| message_ref.id)
+            .collect::<HashSet<_>>();
+        let is_all = self.index.emails_of(thread_id).count() == gone.len();
+        // Unless someone wrote in it, which updates may not have told yet
+        if is_all
+            && read_messages(&self.host, thread.text_channel_ref())
+                .await?
+                .iter()
+                .all(|message| {
+                    message.content.body().is_none()
+                        || gone.contains(&message.id)
+                })
+        {
             request!(
                 self.host,
                 ClientWsRequest::ThreadsDelete {
@@ -383,6 +393,11 @@ impl Forum {
             self.index.remove_thread(thread_id);
             return Ok(());
         }
+        for (message_ref, text, next) in
+            self.index.lost_quotes(thread_id, &gone)
+        {
+            self.restore_quote(message_ref, &text, next).await?;
+        }
         for message_ref in message_refs {
             let message_id = message_ref.id;
             request!(
@@ -392,6 +407,44 @@ impl Forum {
             )?;
             self.index.remove_message(message_id);
         }
+        Ok(())
+    }
+
+    /// Add the text of deleted emails to a message that it was left out from.
+    async fn restore_quote(
+        &mut self,
+        message_ref: MessageRef,
+        text: &str,
+        next: Option<EmailId>,
+    ) -> HostResult<()> {
+        let message = self.get_message(message_ref.clone()).await?;
+        let Some(body) = message.content.body() else {
+            return Ok(());
+        };
+        let (body, is_cut_off) = parse::restore_text(body, text);
+        let mut metadata = message.metadata.unwrap_or_default();
+        if let Some(Value::Object(email)) = metadata.get_mut("email") {
+            email.remove("hidden_quote_of");
+            if let Some(next) = next {
+                email.insert("hidden_quote_of".into(), next.into());
+            }
+            if is_cut_off {
+                email.insert("truncated".into(), true.into());
+            }
+        }
+        let message = request!(
+            self.host,
+            ClientWsRequest::MessagesUpdate {
+                message_ref,
+                message_update: MessageUpdate {
+                    body: Some(body),
+                    metadata: Some(Some(metadata)),
+                    expected_updated_at: message.updated_at,
+                },
+            },
+            ClientWsReply::MessagesUpdate(message) => message
+        )?;
+        self.index.insert_message(&message);
         Ok(())
     }
 

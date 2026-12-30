@@ -345,6 +345,39 @@ impl Index {
         (!email.is_starter).then_some(email.message_ref.id)
     }
 
+    /// The emails whose text was left out from the end of a post's other emails,
+    /// if they are among those that go. Returns the message of each of the
+    /// others, with that text and the email that follows in what it quotes.
+    pub fn lost_quotes(
+        &self,
+        thread_id: ServerThreadId,
+        gone: &HashSet<MessageId>,
+    ) -> Vec<(MessageRef, String, Option<EmailId>)> {
+        let find_gone = |id: &EmailId| {
+            self.emails
+                .get(id)
+                .filter(|email| gone.contains(&email.message_ref.id))
+        };
+        self.emails_of(thread_id)
+            .filter(|(_, email)| !gone.contains(&email.message_ref.id))
+            .filter_map(|(_, email)| {
+                let mut next = &email.hidden_quote_of;
+                let mut texts = Vec::new();
+                while let Some(email) = next.as_ref().and_then(find_gone)
+                    // They only refer to earlier ones
+                    && texts.len() < self.emails.len()
+                {
+                    texts.push(&*email.text);
+                    next = &email.hidden_quote_of;
+                }
+                (!texts.is_empty()).then(|| {
+                    let message_ref = email.message_ref.clone();
+                    (message_ref, texts.join("\n"), next.clone())
+                })
+            })
+            .collect()
+    }
+
     /// The texts of a post's last emails, with what they quote.
     pub fn quotable_texts(
         &self,
@@ -392,7 +425,7 @@ impl Chain {
 }
 
 /// All messages in a text channel.
-async fn read_messages(
+pub async fn read_messages(
     host: &Host,
     text_channel_ref: TextChannelRef,
 ) -> HostResult<Vec<Message>> {

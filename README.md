@@ -42,7 +42,7 @@ Each of the `[[mailboxes]]` has these:
 - Email that you delete, or move to spam or trash, is deleted in Runelink within a few minutes, or a day if a folder or email can't be read, since it may have moved there. A post goes with its last email, unless someone wrote in it. If ten or more emails were posted and all are gone at once, the bot keeps them and logs an error instead.
 - Emails from your own address count as sent by you only if they are in the folder of sent emails, since anyone can put your address in `From`. Others are shown as `Unverified`, after a few minutes without one there, or a day if a folder or email can't be read.
 - Drafts, spam, and trash aren't posted, and neither is email from before the first import's `history_days`.
-- Bodies are plain text, and HTML is turned into text that shows where links lead. Text quoted at the end of a reply is left out if another email in the post starts with all of it. Only the first 1 MiB of an email is read, and texts and titles that are longer than hosts allow (10,000 and 200 characters) are cut off.
+- Bodies are plain text, and HTML is turned into text that shows where links lead. Text quoted at the end of a reply is left out if it is all of another email in the post, and added when that is deleted. Only the first 1 MiB of an email is read, and texts and titles that are longer than hosts allow (10,000 and 200 characters) are cut off.
 
 Clients that show more than text can use the `email` object in metadata:
 
