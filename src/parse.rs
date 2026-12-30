@@ -9,10 +9,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::{host::MAX_MESSAGE_CHARS, html, sender};
+use crate::{host::MAX_MESSAGE_CHARS, html, markdown, sender};
 
+/// Follows a text that isn't complete. Senders can't write it like this, since
+/// what they write is escaped.
+const MISSING_TEXT: &str = "\n\n*Some of this email's text is missing.*";
 /// Longer texts are cut off, to fit in a message below the sender.
-const MAX_BODY_CHARS: usize = MAX_MESSAGE_CHARS - sender::MAX_ADDED_CHARS;
+const MAX_BODY_CHARS: usize =
+    MAX_MESSAGE_CHARS - sender::MAX_ADDED_CHARS - MISSING_TEXT.len();
+/// How much of links to keep where they would leave no room for the text.
+const MAX_LINK_CHARS: usize = 40;
 /// How long to read an email's HTML before leaving out the rest, which only
 /// crafted ones take.
 const MAX_HTML_TIME: Duration = Duration::from_secs(2);
@@ -20,8 +26,10 @@ const MAX_HTML_TIME: Duration = Duration::from_secs(2);
 /// stays far below its limit.
 const MAX_RECIPIENTS: usize = 50;
 const MAX_ATTACHMENTS: usize = 50;
-pub const MAX_NAME_CHARS: usize = 200;
-pub const MAX_ADDRESS_CHARS: usize = 320;
+const MAX_NAME_CHARS: usize = 200;
+/// These have to leave room for the text.
+pub const MAX_SENDER_CHARS: usize = 100;
+pub const MAX_ADDRESS_CHARS: usize = 254;
 const MAX_SUBJECT_CHARS: usize = 500;
 /// Below the limit for all metadata of a message.
 const MAX_METADATA_BYTES: usize = 48 * 1024;
@@ -40,6 +48,7 @@ pub struct Email {
     pub references: Vec<String>,
     pub subject: Option<String>,
     pub from: Address,
+    /// Its text as Markdown.
     pub body: String,
     /// Shown by clients that know about emails.
     pub metadata: Metadata,
@@ -155,7 +164,8 @@ pub fn parse(raw: &[u8], is_cut_off: bool, authserv_id: Option<&str>) -> Email {
         .filter(|subject| !subject.is_empty());
     let from = sender(&message);
 
-    let (body, is_body_cut_off) = body(&message);
+    let (body, is_body_cut_off) =
+        body(&message, is_cut_off && attachments.is_empty());
 
     let ids = |list: Option<mail_parser::TextList>, nearest_first: bool| {
         let ids = list
@@ -276,8 +286,32 @@ pub fn parse(raw: &[u8], is_cut_off: bool, authserv_id: Option<&str>) -> Email {
     }
 }
 
-/// The text of an email, and whether some of it was left out.
-fn body(message: &mail_parser::Message) -> (String, bool) {
+/// The text of an email, and whether some of it was left out, such as if `is_cut_off`
+/// says that it goes on after what was read.
+fn body(message: &mail_parser::Message, is_cut_off: bool) -> (String, bool) {
+    let (mut text, mut is_all) = text(message, usize::MAX);
+    if !is_all || text.chars().count() > MAX_BODY_CHARS {
+        (text, is_all) = self::text(message, MAX_LINK_CHARS);
+    }
+    fit(text, MAX_BODY_CHARS, is_all && !is_cut_off)
+}
+
+/// Cut off a text that is too long, and say in it if some is missing, returning
+/// whether that is so.
+fn fit(text: String, max_chars: usize, is_all: bool) -> (String, bool) {
+    let cut = cut_off(&text, max_chars);
+    if is_all && cut.is_none() {
+        return (text, false);
+    }
+    let text = cut.unwrap_or(text) + MISSING_TEXT;
+    (text.trim_start().into(), true)
+}
+
+/// The text of an email as Markdown, and whether that is all of it.
+fn text(
+    message: &mail_parser::Message,
+    max_link_chars: usize,
+) -> (String, bool) {
     let deadline = Instant::now() + MAX_HTML_TIME;
     let mut is_cut_off = false;
     let mut render = |parts: Vec<mail_parser::MessagePart>| {
@@ -290,7 +324,8 @@ fn body(message: &mail_parser::Message) -> (String, bool) {
             let part_text = match part.kind() {
                 PartKind::Text => part.text().map(|text| text.into_owned()),
                 PartKind::Html => part.html_utf8().map(|html| {
-                    let (text, is_all) = html::to_text(&html, deadline);
+                    let (text, is_all) =
+                        html::to_text(&html, deadline, max_link_chars);
                     is_cut_off |= !is_all;
                     text
                 }),
@@ -303,17 +338,14 @@ fn body(message: &mail_parser::Message) -> (String, bool) {
                 text.push_str(&part_text);
             }
         }
-        clean_text(&text)
+        markdown::escape(&clean_text(&text))
     };
     // Some senders leave the plain text empty
     let mut text = render(message.text_body().collect());
     if text.is_empty() {
         text = render(message.html_body().collect());
     }
-    match cut_off(&text, MAX_BODY_CHARS) {
-        Some(start) => (start, true),
-        None => (text, is_cut_off),
-    }
+    (text, !is_cut_off)
 }
 
 /// The start of a text that is longer than `max_chars`, which it fits in.
@@ -410,7 +442,7 @@ fn address(mailbox: mail_parser::Mailbox) -> Address {
     Address {
         name: mailbox
             .name()
-            .map(clean_name)
+            .map(|name| clean_line(name, MAX_SENDER_CHARS))
             .filter(|name| !name.is_empty() && *name != address),
         address,
     }
@@ -716,17 +748,18 @@ mod tests {
         for (letter, origin) in [
             ("İ", Origin::Received),
             ("😀", Origin::Received),
-            ("a", Origin::Received),
-            ("a", Origin::Unverified),
+            ("*", Origin::Received),
+            ("*", Origin::Unverified),
         ] {
             let long = letter.repeat(30_000);
             let email = parse_text(&format!(
                 "From: \"{}\" <{}@b.c>\n\n{long}",
                 letter.repeat(300),
-                letter.repeat(150),
+                letter.repeat(100),
             ));
             assert_eq!(email.metadata["truncated"], true);
-            assert_eq!(email.body.chars().count(), MAX_BODY_CHARS);
+            let text = email.body.strip_suffix(MISSING_TEXT).unwrap();
+            assert_eq!(text.chars().count(), MAX_BODY_CHARS);
             assert!(email.from.address.ends_with("@b.c"));
             let mut message = NewMessage {
                 author: UserRef::new("b".into(), Host::parse("b.c").unwrap()),
@@ -742,6 +775,19 @@ mod tests {
         let most = "😀".repeat(MAX_BODY_CHARS);
         let email = parse_text(&format!("From: a@b.c\n\n{most}"));
         assert_eq!(email.body, most);
+        assert!(email.metadata.get("truncated").is_none());
+        // Links only leave out what they lead to if there is no room for it
+        let html = |count| {
+            let link =
+                format!("<a href='https://a.b/{}'>a</a> ", "c".repeat(200));
+            parse_text(&format!(
+                "From: a@b.c\nContent-Type: text/html\n\n{}",
+                link.repeat(count)
+            ))
+        };
+        assert!(html(1).body.contains(&"c".repeat(200)));
+        let email = html(100);
+        assert!(email.body.ends_with("ccc…)"), "{}", email.body);
         assert!(email.metadata.get("truncated").is_none());
         assert_eq!(clean_line("abcd", 4), "abcd");
         assert_eq!(clean_line("abcde", 4), "abc…");

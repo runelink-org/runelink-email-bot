@@ -7,14 +7,17 @@ use time::{
     OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339,
 };
 
-use crate::parse::{self, Address};
+use crate::{
+    markdown,
+    parse::{self, Address},
+};
 
 const GAP: &str = "\n\n";
 
-/// The most characters that [`show`] adds to a message: a name, an address, and
-/// some more.
+/// The most characters that [`show`] adds to a message: a name and an address,
+/// where each may be escaped, and some more.
 pub const MAX_ADDED_CHARS: usize =
-    parse::MAX_NAME_CHARS + parse::MAX_ADDRESS_CHARS + 80;
+    2 * (parse::MAX_SENDER_CHARS + parse::MAX_ADDRESS_CHARS) + 80;
 
 /// Whether an email is from the mailbox itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,7 +73,7 @@ pub fn text_of(body: &str) -> &str {
 /// The name for a sender. It always shows the address, since anyone can send
 /// an email with any name.
 fn name(from: &Address, origin: Origin) -> String {
-    let address = &from.address;
+    let address = markdown::escape_name(&from.address);
     if origin == Origin::Unverified {
         return format!("Unverified: {address}");
     }
@@ -86,9 +89,9 @@ fn name(from: &Address, origin: Origin) -> String {
         Some(name)
             if origin != Origin::Sent && !name.contains(['@', '＠', '﹫']) =>
         {
-            format!("{name} <{address}>")
+            format!("{} <{address}>", markdown::escape_name(name))
         }
-        _ => address.clone(),
+        _ => address,
     }
 }
 
@@ -126,6 +129,7 @@ mod tests {
             ("Me", "me@b.com", Unverified, "Unverified: me@b.com"),
             ("Al", "", Received, "Unknown sender"),
             ("Al", "аl@b.com", Received, "Not only ASCII: аl@b.com"),
+            ("||A", "a*@b.com", Received, r"\|\|A <a\*@b.com>"),
         ] {
             assert_eq!(
                 show(name, address, origin),

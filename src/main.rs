@@ -7,6 +7,7 @@ mod html;
 mod imap;
 mod index;
 mod mailbox;
+mod markdown;
 mod parse;
 mod post;
 mod sender;

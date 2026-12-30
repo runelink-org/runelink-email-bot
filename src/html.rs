@@ -5,7 +5,7 @@
 use std::{cell::RefCell, time::Instant};
 
 use html5ever::{
-    Attribute,
+    Attribute, LocalName,
     tendril::StrTendril,
     tokenizer::{
         BufferQueue, Tag, TagKind, Token, TokenSink, TokenSinkResult,
@@ -20,10 +20,18 @@ const MAX_QUOTE_DEPTH: usize = 5;
 pub const MAX_TEXT_BYTES: usize = 256 * 1024;
 
 /// Read HTML until a deadline or a lot of text, returning its text and whether
-/// that is all.
-pub fn to_text(html: &str, deadline: Instant) -> (String, bool) {
+/// that is all. Where links lead is cut off after `max_link_chars`.
+pub fn to_text(
+    html: &str,
+    deadline: Instant,
+    max_link_chars: usize,
+) -> (String, bool) {
+    let writer = Writer {
+        max_link_chars,
+        ..Default::default()
+    };
     let tokenizer =
-        Tokenizer::new(Sink(RefCell::default()), Default::default());
+        Tokenizer::new(Sink(RefCell::new(writer)), Default::default());
     let mut rest = html;
     while !rest.is_empty()
         && Instant::now() < deadline
@@ -40,7 +48,8 @@ pub fn to_text(html: &str, deadline: Instant) -> (String, bool) {
     tokenizer.end();
     let mut writer = tokenizer.sink.0.into_inner();
     writer.end_link();
-    (writer.text, rest.is_empty())
+    // What never ends may hide more than it should
+    (writer.text, rest.is_empty() && writer.hidden.is_empty())
 }
 
 struct Sink(RefCell<Writer>);
@@ -56,10 +65,13 @@ struct Writer {
     quote_depth: usize,
     /// How many elements keep spaces and line breaks as they are.
     pre_depth: usize,
-    /// Whether the text belongs to an element that isn't shown.
-    is_hidden: bool,
+    /// Whether the text belongs to an element that isn't HTML.
+    is_raw: bool,
+    /// The open element that its style hides, and those open in it.
+    hidden: Vec<LocalName>,
     /// The target of the open link, and where its text starts.
     link: Option<(String, usize)>,
+    max_link_chars: usize,
 }
 
 impl TokenSink for Sink {
@@ -68,18 +80,25 @@ impl TokenSink for Sink {
     fn process_token(&self, token: Token, _line: u64) -> TokenSinkResult<()> {
         let mut writer = self.0.borrow_mut();
         match token {
-            Token::CharacterTokens(text) if !writer.is_hidden => {
+            Token::CharacterTokens(text)
+                if !writer.is_raw && writer.hidden.is_empty() =>
+            {
                 writer.write(&text);
             }
             Token::TagToken(tag) if tag.kind == TagKind::EndTag => {
-                writer.is_hidden = false;
-                writer.end(&tag.name);
+                if !std::mem::take(&mut writer.is_raw)
+                    && !writer.end_hidden(&tag.name)
+                {
+                    writer.end(&tag.name);
+                }
             }
             Token::TagToken(tag) => {
                 let raw = match &*tag.name {
                     // In an image, where nothing follows that belongs to it
                     _ if tag.self_closing => {
-                        writer.start(&tag);
+                        if writer.hidden.is_empty() {
+                            writer.start(&tag);
+                        }
                         return TokenSinkResult::Continue;
                     }
                     "script" => RawKind::ScriptData,
@@ -88,11 +107,13 @@ impl TokenSink for Sink {
                     }
                     "title" | "textarea" => RawKind::Rcdata,
                     _ => {
-                        writer.start(&tag);
+                        if !writer.start_hidden(&tag) {
+                            writer.start(&tag);
+                        }
                         return TokenSinkResult::Continue;
                     }
                 };
-                writer.is_hidden = true;
+                writer.is_raw = true;
                 return TokenSinkResult::RawData(raw);
             }
             _ => {}
@@ -102,6 +123,55 @@ impl TokenSink for Sink {
 }
 
 impl Writer {
+    /// Whether an element that starts is hidden, or in one that is.
+    fn start_hidden(&mut self, tag: &Tag) -> bool {
+        // These end without an end tag. The others only do so along with what
+        // they are in.
+        let ends = match self.hidden.as_slice() {
+            [hidden] => match &**hidden {
+                "p" => breaks_around(&tag.name) > 0,
+                "td" | "th" => matches!(&*tag.name, "td" | "th" | "tr"),
+                "li" | "tr" => *hidden == tag.name,
+                _ => false,
+            },
+            _ => false,
+        };
+        if ends {
+            self.hidden.clear();
+        }
+        if self.hidden.is_empty() && !is_hidden(tag) {
+            return false;
+        }
+        let has_content = !matches!(
+            &*tag.name,
+            "area"
+                | "base"
+                | "br"
+                | "col"
+                | "embed"
+                | "hr"
+                | "img"
+                | "input"
+                | "link"
+                | "meta"
+                | "source"
+                | "track"
+                | "wbr"
+        );
+        if has_content {
+            self.hidden.push(tag.name.clone());
+        }
+        true
+    }
+
+    /// Whether an element that ends is hidden. One that wasn't open in there
+    /// ends what is hidden, since it is around it.
+    fn end_hidden(&mut self, name: &LocalName) -> bool {
+        let start = self.hidden.iter().rposition(|open| open == name);
+        self.hidden.truncate(start.unwrap_or(0));
+        start.is_some()
+    }
+
     fn start(&mut self, tag: &Tag) {
         self.break_around(&tag.name);
         match &*tag.name {
@@ -147,16 +217,7 @@ impl Writer {
 
     /// Start a new line, or a paragraph, before and after some elements.
     fn break_around(&mut self, name: &str) {
-        let breaks = match name {
-            "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote"
-            | "pre" | "hr" => 2,
-            "address" | "article" | "aside" | "body" | "center" | "dd"
-            | "div" | "dl" | "dt" | "figcaption" | "figure" | "footer"
-            | "form" | "header" | "li" | "main" | "nav" | "ol" | "section"
-            | "table" | "tr" | "ul" => 1,
-            _ => return,
-        };
-        self.breaks = self.breaks.max(breaks);
+        self.breaks = self.breaks.max(breaks_around(name));
     }
 
     fn write(&mut self, text: &str) {
@@ -200,13 +261,50 @@ impl Writer {
             return;
         };
         let text = self.text[start..].trim();
+        let is_said = without_scheme(text) == without_scheme(&target);
+        let target = match target.char_indices().nth(self.max_link_chars) {
+            Some((end, _)) => format!("{}…", &target[..end]),
+            None => target,
+        };
         if text.is_empty() {
             self.write(&target);
             self.space = true;
-        } else if without_scheme(text) != without_scheme(&target) {
+        } else if !is_said {
             self.text.push_str(&format!(" ({target})"));
         }
     }
+}
+
+/// How many lines to break before and after an element.
+fn breaks_around(name: &str) -> u8 {
+    match name {
+        "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote"
+        | "pre" | "hr" => 2,
+        "address" | "article" | "aside" | "body" | "center" | "dd" | "div"
+        | "dl" | "dt" | "figcaption" | "figure" | "footer" | "form"
+        | "header" | "li" | "main" | "nav" | "ol" | "section" | "table"
+        | "tr" | "ul" => 1,
+        _ => 0,
+    }
+}
+
+/// Whether an element is clearly not meant to be seen, such as a text that is
+/// only for previews.
+fn is_hidden(tag: &Tag) -> bool {
+    let style = attribute(tag, "style").unwrap_or_default();
+    let style = without_spaces(style).to_ascii_lowercase();
+    attribute(tag, "hidden").is_some()
+        || style.split(';').any(|rule| {
+            matches!(
+                rule.trim_end_matches("!important"),
+                "display:none"
+                    | "visibility:hidden"
+                    | "opacity:0"
+                    | "font-size:0"
+                    | "font-size:0px"
+                    | "mso-hide:all"
+            )
+        })
 }
 
 fn attribute<'a>(tag: &'a Tag, name: &str) -> Option<&'a str> {
@@ -261,7 +359,7 @@ mod tests {
     const MAX_TIME: Duration = Duration::from_secs(2);
 
     fn text_of(html: &str) -> String {
-        to_text(html, Instant::now() + MAX_TIME).0
+        to_text(html, Instant::now() + MAX_TIME, usize::MAX).0
     }
 
     #[test]
@@ -295,6 +393,34 @@ mod tests {
         ] {
             assert_eq!(text_of(html), text, "{html}");
         }
+    }
+
+    #[test]
+    fn hidden_elements_are_left_out() {
+        for (html, text) in [
+            (
+                "<div style='color:red; Display: none !important'>a<div>b<br>\
+                 </div><img alt=c></div>d",
+                "d",
+            ),
+            ("<span hidden>a<b>b</span>c", "c"),
+            ("<div hidden><style>x</style>a</div>b", "b"),
+            // Without their end tags
+            ("<p hidden>a<b>b</b><p>c", "c"),
+            ("<table><tr><td hidden>a<td>b</table>c", "b\nc"),
+            ("<table><tr><td hidden>a<tr><td>b</table>c", "b\nc"),
+            ("<div><i hidden>a</div>b", "b"),
+            ("<p style='display:block'>a", "a"),
+        ] {
+            let deadline = Instant::now() + MAX_TIME;
+            assert_eq!(
+                to_text(html, deadline, usize::MAX),
+                (text.into(), true),
+                "{html}"
+            );
+        }
+        let deadline = Instant::now() + MAX_TIME;
+        assert!(!to_text("a<div hidden>b", deadline, usize::MAX).1);
     }
 
     #[test]
@@ -338,6 +464,7 @@ mod tests {
             "<b><p>".repeat(100_000),
             "<a href=https://a.b>x".repeat(50_000),
             "<table><tr><td>".repeat(50_000),
+            format!("<div hidden>{}", "<b><i></u></i>".repeat(50_000)),
             format!("<a{}>", attributes.collect::<String>()),
             "&".repeat(1_000_000),
             "<!--".repeat(250_000),
