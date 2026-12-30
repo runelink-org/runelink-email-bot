@@ -39,7 +39,7 @@ const MAX_REFERENCES_BYTES: usize = 6 * 1024;
 const MAX_ID_BYTES: usize = 998;
 
 /// An email, as it is kept until it is posted.
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub struct Email {
     pub header_id: Option<String>,
     /// The emails it follows, nearest first.
@@ -520,13 +520,13 @@ fn dmarc_result(
 }
 
 /// Prefixes that replies and forwards add to subjects, in common languages.
-const REPLY_PREFIXES: [&str; 8] =
-    ["re", "aw", "sv", "vs", "antw", "odp", "ynt", "回复"];
-const FORWARD_PREFIXES: [&str; 7] =
-    ["fwd", "fw", "wg", "tr", "vb", "rv", "转发"];
+const PREFIXES: [&str; 15] = [
+    "re", "aw", "sv", "vs", "antw", "odp", "ynt", "回复", "fwd", "fw", "wg",
+    "tr", "vb", "rv", "转发",
+];
 
-/// Split a prefix such as `Re:`, `RE[2]:`, or `Fwd:` from a subject.
-fn split_prefix(subject: &str) -> Option<(&str, &str)> {
+/// The rest of a subject after a prefix such as `Re:`, `RE[2]:`, or `Fwd:`.
+fn without_prefix(subject: &str) -> Option<&str> {
     let (prefix, rest) = subject.split_once([':', '：'])?;
     let prefix = prefix.trim();
     let word = prefix
@@ -538,11 +538,10 @@ fn split_prefix(subject: &str) -> Option<(&str, &str)> {
                 .all(|c| c.is_ascii_digit())
         })
         .map_or(prefix, |(word, _)| word);
-    REPLY_PREFIXES
+    PREFIXES
         .iter()
-        .chain(&FORWARD_PREFIXES)
         .any(|known| word.eq_ignore_ascii_case(known))
-        .then(|| (word, rest.trim_start()))
+        .then(|| rest.trim_start())
 }
 
 /// A hash of all that is kept of an email, except for what the provider added.
@@ -563,7 +562,7 @@ pub fn text_hash(email: &Email, fingerprint: &[u8; 32]) -> [u8; 32] {
 pub fn base_subject(subject: &str) -> String {
     let mut subject = subject.trim();
     loop {
-        if let Some((_, rest)) = split_prefix(subject) {
+        if let Some(rest) = without_prefix(subject) {
             subject = rest;
             continue;
         }
@@ -742,7 +741,7 @@ mod tests {
              one\u{0}\u{200b} \n\n\n\ntwo\n",
         );
         assert_eq!(email.body, "one\n\ntwo");
-        let stored = serde_json::to_string(&email).unwrap();
+        let stored = json!(email.metadata).to_string();
         assert!(!stored.contains("\\u0000"), "{stored}");
     }
 

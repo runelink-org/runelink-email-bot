@@ -293,23 +293,14 @@ fn breaks_around(name: &str) -> u8 {
     }
 }
 
-/// Whether an element is clearly not meant to be seen, such as a text that is
-/// only for previews.
+/// Whether an element isn't shown, such as a text that is only for previews.
 fn is_hidden(tag: &Tag) -> bool {
     let style = attribute(tag, "style").unwrap_or_default();
     let style = without_spaces(style).to_ascii_lowercase();
     attribute(tag, "hidden").is_some()
-        || style.split(';').any(|rule| {
-            matches!(
-                rule.trim_end_matches("!important"),
-                "display:none"
-                    | "visibility:hidden"
-                    | "opacity:0"
-                    | "font-size:0"
-                    | "font-size:0px"
-                    | "mso-hide:all"
-            )
-        })
+        || style
+            .split(';')
+            .any(|rule| rule.trim_end_matches("!important") == "display:none")
 }
 
 fn attribute<'a>(tag: &'a Tag, name: &str) -> Option<&'a str> {
