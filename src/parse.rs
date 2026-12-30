@@ -425,9 +425,10 @@ fn clean_name(name: &str) -> String {
     clean_line(name, MAX_NAME_CHARS)
 }
 
-/// Addresses compare without case, as every common provider treats them.
+/// Addresses compare without case, as every common provider treats them. Other
+/// letters stay, since some have an ASCII one as their lower case.
 fn clean_address(address: &str) -> String {
-    let address = clean_line(&address.to_lowercase(), MAX_ADDRESS_CHARS);
+    let address = clean_line(&address.to_ascii_lowercase(), MAX_ADDRESS_CHARS);
     address.trim_end_matches('.').into()
 }
 
@@ -863,6 +864,8 @@ mod tests {
             ("From: b@evil.example X: a@bank.example\n", ""),
             ("From: X: a@bank.example;\n", ""),
             ("From: a@b.c.\n", "a@b.c"),
+            // The Kelvin sign, which isn't a K
+            ("From: \u{212a}K@b.c\n", "\u{212a}k@b.c"),
             ("", ""),
         ] {
             assert_eq!(

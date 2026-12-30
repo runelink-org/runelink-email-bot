@@ -30,7 +30,8 @@ pub enum Origin {
     Received,
 }
 
-/// Show who an email is from and when it arrived, at the top of its message.
+/// Show who an email is from and when it arrived, at the top of its message,
+/// whose metadata has the rest of what is known about it.
 pub fn show(
     message: &mut NewMessage,
     from: &Address,
@@ -40,18 +41,14 @@ pub fn show(
     let received_at = received_at.to_offset(UtcOffset::UTC);
     let (date, hour, minute) =
         (received_at.date(), received_at.hour(), received_at.minute());
-    message.body = format!(
-        "{} · {date} {hour:02}:{minute:02} UTC{GAP}{}",
-        name(from, origin),
-        message.body
-    );
+    let mut is_failed = false;
     let metadata = message.metadata.get_or_insert_default();
     if let Some(email) = metadata
         .entry("email")
         .or_insert_with(|| Metadata::new().into())
         .as_object_mut()
     {
-        email.insert("from".into(), json!(from));
+        is_failed = email.get("dmarc").is_some_and(|it| it == "fail");
         if let Ok(received_at) = received_at.format(&Rfc3339) {
             email.insert("received_at".into(), received_at.into());
         }
@@ -63,6 +60,11 @@ pub fn show(
             Origin::Received => None,
         };
     }
+    message.body = format!(
+        "{} · {date} {hour:02}:{minute:02} UTC{GAP}{}",
+        name(from, origin, is_failed),
+        message.body
+    );
 }
 
 /// The text of an email's message, without what [`show`] added.
@@ -71,11 +73,15 @@ pub fn text_of(body: &str) -> &str {
 }
 
 /// The name for a sender. It always shows the address, since anyone can send
-/// an email with any name.
-fn name(from: &Address, origin: Origin) -> String {
+/// an email with any name. `is_failed` says that the provider found that it isn't
+/// from there.
+fn name(from: &Address, origin: Origin, is_failed: bool) -> String {
     let address = markdown::escape_name(&from.address);
     if origin == Origin::Unverified {
         return format!("Unverified: {address}");
+    }
+    if is_failed {
+        return format!("Failed sender check: {address}");
     }
     if address.is_empty() {
         return "Unknown sender".into();
@@ -103,13 +109,16 @@ mod tests {
 
     #[test]
     fn messages_show_senders_whose_text_can_be_read_back() {
-        let show = |name: &str, address: &str, origin| {
+        let show = |name: &str, address: &str, origin, dmarc: &str| {
             let host = Host::parse("example.com").unwrap();
             let mut message = NewMessage {
                 author: UserRef::new("bot".into(), host),
                 body: "Hi\n\nthere".into(),
                 reply_to: None,
-                metadata: None,
+                metadata: Some(Metadata::from_iter([(
+                    "email".into(),
+                    json!({ "dmarc": dmarc }),
+                )])),
                 idempotency_key: None,
             };
             let from = Address {
@@ -132,7 +141,16 @@ mod tests {
             ("||A", "a*@b.com", Received, r"\|\|A <a\*@b.com>"),
         ] {
             assert_eq!(
-                show(name, address, origin),
+                show(name, address, origin, "none"),
+                format!("{expected} · 2026-01-01 00:00 UTC")
+            );
+        }
+        for (origin, expected) in [
+            (Received, "Failed sender check: al@b.com"),
+            (Unverified, "Unverified: al@b.com"),
+        ] {
+            assert_eq!(
+                show("Al", "al@b.com", origin, "fail"),
                 format!("{expected} · 2026-01-01 00:00 UTC")
             );
         }

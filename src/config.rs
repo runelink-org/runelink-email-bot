@@ -152,7 +152,7 @@ fn parse(text: &str, dir: &Path) -> Result<Config, String> {
         .mailboxes
         .into_iter()
         .map(|mailbox| {
-            let address = mailbox.address.trim().to_lowercase();
+            let address = mailbox.address.trim().to_ascii_lowercase();
             if !address.contains('@') {
                 return Err("an address isn't an email address".into());
             }
