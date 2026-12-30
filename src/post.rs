@@ -9,9 +9,9 @@ use runelink_client::ws::HostErrorKind;
 use runelink_types::{
     ClientWsReply, ClientWsRequest, ClientWsUpdate, Message,
     MessageIdempotencyKey, MessageRef, MessageUpdate, NewMessage,
-    NewServerThread, ServerChannel, ServerChannelRef, ServerThread,
-    ServerThreadId, ServerThreadRef, ServerThreadUpdate, ServerVisibility,
-    metadata::Metadata,
+    NewServerThread, ServerChannel, ServerChannelRef, ServerChannelUpdate,
+    ServerThread, ServerThreadId, ServerThreadRef, ServerThreadUpdate,
+    ServerVisibility, metadata::Metadata,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -39,9 +39,10 @@ const SENT_DELAY: time::Duration = time::Duration::minutes(3);
 /// them.
 const BATCH: usize = 20;
 
-/// If at least this many emails are all gone at once, something else is more
-/// likely than that all of them were deleted.
+/// If at least this many emails, and more than one in `SUSPICIOUS_SHARE`, are
+/// gone, something else is more likely than that all of them were deleted.
 const SUSPICIOUS_LOSS: usize = 10;
+const SUSPICIOUS_SHARE: usize = 4;
 
 /// How often an email can be posted again after its message was deleted.
 const MAX_GENERATIONS: u32 = 100;
@@ -60,6 +61,10 @@ pub struct Forum {
     pub host: Host,
     pub channel: ServerChannel,
     pub index: Index,
+    /// How many emails there were when too many of them went missing. Until
+    /// they are back or someone confirms it, nothing is deleted. The forum's
+    /// metadata has this too, so that it outlasts the connection.
+    pub deletions_held_from: Option<usize>,
 }
 
 impl Forum {
@@ -346,10 +351,21 @@ impl Forum {
     /// email may have moved.
     pub async fn delete_missing(
         &mut self,
-        mail: &Mail,
+        mail: &mut Mail,
         synced_at: Instant,
     ) -> HostResult<()> {
         let emails = &self.index.emails;
+        let missing_since = emails.values().filter_map(|it| it.missing_since);
+        let Some(first) = missing_since.clone().min() else {
+            mail.is_loss_confirmed = false;
+            return self.hold_deletions(None).await;
+        };
+        let count = missing_since.count();
+        // New ones don't make it less suspicious
+        let known = emails.values().filter(|it| it.known_since <= first);
+        let known = known.count();
+        let known = self.deletions_held_from.map_or(known, |it| it.min(known));
+        let is_suspicious = is_suspicious(count, known);
         let is_missing = |since: Option<Instant>| {
             since.is_some_and(|since| {
                 synced_at.saturating_duration_since(since) >= MISSING_FOR
@@ -362,18 +378,23 @@ impl Forum {
                 .or_default()
                 .push(email.message_ref.clone());
         }
+        if !is_suspicious {
+            self.hold_deletions(None).await?;
+        }
         if missing.is_empty() || mail.may_miss_emails() {
             return Ok(());
         }
-        let count = missing.values().map(Vec::len).sum::<usize>();
-        if count == emails.len() && count >= SUSPICIOUS_LOSS {
-            log::error!(
-                "None of the {count} emails that were posted are in the \
-                 mailbox any more, so they are kept. If that is right, delete \
-                 the forum"
-            );
-            return Ok(());
+        if is_suspicious && !mail.is_loss_confirmed {
+            if self.deletions_held_from.is_none() {
+                log::error!(
+                    "{count} of {known} emails are no longer in the mailbox, so \
+                     nothing is deleted until they are back. If they are meant \
+                     to be gone, run the bot once with --delete-missing"
+                );
+            }
+            return self.hold_deletions(Some(known)).await;
         }
+        let count = missing.values().map(Vec::len).sum::<usize>();
         log::info!("Emails gone from the mailbox: {count}");
         for (thread_id, message_refs) in missing {
             match self.delete_from_post(thread_id, message_refs).await {
@@ -384,6 +405,40 @@ impl Forum {
             }
         }
         Ok(())
+    }
+
+    /// Remember whether too many emails are missing to delete any.
+    async fn hold_deletions(&mut self, from: Option<usize>) -> HostResult<()> {
+        if std::mem::replace(&mut self.deletions_held_from, from) == from {
+            return Ok(());
+        }
+        let channel = request!(
+            self.host,
+            ClientWsRequest::ChannelsGetById {
+                channel_ref: self.channel.to_ref(),
+            },
+            ClientWsReply::ChannelsGetById(channel) => channel
+        )?;
+        let mut metadata = channel.metadata.unwrap_or_default();
+        if let Some(Value::Object(email)) = metadata.get_mut("email") {
+            email.remove("deletions_held_from");
+            if let Some(from) = from {
+                email.insert("deletions_held_from".into(), from.into());
+            }
+        }
+        request!(
+            self.host,
+            ClientWsRequest::ChannelsUpdate {
+                channel_ref: self.channel.to_ref(),
+                channel_update: ServerChannelUpdate {
+                    expected_updated_at: channel.updated_at,
+                    title: None,
+                    description: None,
+                    metadata: Some(Some(metadata)),
+                },
+            },
+            ClientWsReply::ChannelsUpdate(_) => ()
+        )
     }
 
     async fn delete_from_post(
@@ -639,6 +694,10 @@ impl Forum {
     }
 }
 
+fn is_suspicious(missing: usize, known: usize) -> bool {
+    missing >= SUSPICIOUS_LOSS && missing * SUSPICIOUS_SHARE > known
+}
+
 /// The metadata has the whole subject, which replies are compared with.
 fn title(subject: Option<&str>) -> String {
     parse::clean_line(subject.unwrap_or("(no subject)"), MAX_TITLE_CHARS)
@@ -663,6 +722,16 @@ mod tests {
     use runelink_types::{Host, ServerChannelId};
 
     use super::*;
+
+    #[test]
+    fn many_missing_emails_are_suspicious() {
+        for (missing, known) in [(12, 12), (12, 13), (10, 39)] {
+            assert!(is_suspicious(missing, known));
+        }
+        for (missing, known) in [(9, 9), (10, 40), (100, 10_000)] {
+            assert!(!is_suspicious(missing, known));
+        }
+    }
 
     #[test]
     fn keys_only_depend_on_the_forum_and_email() {

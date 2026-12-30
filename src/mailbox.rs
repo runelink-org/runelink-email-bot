@@ -54,6 +54,9 @@ struct Mailbox {
     /// Emails from before this day stay in the mailbox only. It is fixed, so
     /// that emails don't leave the forum as they get older.
     synced_since: Date,
+    /// See [`Forum::deletions_held_from`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deletions_held_from: Option<usize>,
 }
 
 pub struct Syncer {
@@ -66,12 +69,18 @@ pub struct Syncer {
 }
 
 impl Syncer {
-    pub fn new(account: Account, config: MailboxConfig) -> Self {
+    /// `is_loss_confirmed` says that emails may be deleted even if many of them
+    /// went missing.
+    pub fn new(
+        account: Account,
+        config: MailboxConfig,
+        is_loss_confirmed: bool,
+    ) -> Self {
         Self {
             account,
             config,
             forum_id: None,
-            mail: Mail::default(),
+            mail: Mail::new(is_loss_confirmed),
             retry_delay: MIN_RETRY_DELAY,
         }
     }
@@ -104,7 +113,7 @@ impl Syncer {
     /// again.
     async fn run_signed_in(&mut self) -> Result<Infallible> {
         let (host, mut lost) = Host::sign_in(&self.account).await?;
-        let (channel, synced_since) = self.find_forum(&host).await?;
+        let (channel, mailbox) = self.find_forum(&host).await?;
         let index = Index::load(&host, &channel).await?;
         log::info!(
             "Signed in as {} for {}, with {} emails in {} posts",
@@ -118,11 +127,13 @@ impl Syncer {
             host,
             channel,
             index,
+            deletions_held_from: mailbox.deletions_held_from,
         };
         let sync = async {
             loop {
-                let Err(error) =
-                    self.sync_until_failure(&mut forum, synced_since).await;
+                let Err(error) = self
+                    .sync_until_failure(&mut forum, mailbox.synced_since)
+                    .await;
                 match error {
                     // The host's connection is still fine
                     Error::Imap(_) => self.wait_after(&error).await,
@@ -203,7 +214,7 @@ impl Syncer {
     async fn find_forum(
         &mut self,
         host: &Host,
-    ) -> Result<(ServerChannel, Date)> {
+    ) -> Result<(ServerChannel, Mailbox)> {
         let server_ref = &self.config.server_ref;
         let server = request!(
             host,
@@ -263,7 +274,7 @@ impl Syncer {
             )));
         }
         self.forum_id = Some(channel.id);
-        Ok((channel, mailbox.synced_since))
+        Ok((channel, mailbox))
     }
 
     async fn create_forum(
@@ -275,6 +286,7 @@ impl Syncer {
             address: self.config.address.clone(),
             bot: host.bot.clone(),
             synced_since: (OffsetDateTime::now_utc() - history).date(),
+            deletions_held_from: None,
         };
         let email = ("email".to_string(), json!(mailbox));
         let new_channel = NewServerChannel {

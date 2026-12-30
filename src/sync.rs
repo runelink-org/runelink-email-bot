@@ -116,11 +116,22 @@ pub struct Mail {
     /// may keep undoing it.
     pub updated: HashMap<ServerThreadId, (PostState, Repeats)>,
     unreadable: HashMap<Place, Unreadable>,
+    /// Since when folders are gone that had emails which are in no other.
+    unlisted: HashMap<String, Instant>,
+    /// Whether someone said that a loss of many emails is right.
+    pub is_loss_confirmed: bool,
     /// Whether to read emails one by one, to find one that can't be read.
     is_careful: bool,
 }
 
 impl Mail {
+    pub fn new(is_loss_confirmed: bool) -> Self {
+        Self {
+            is_loss_confirmed,
+            ..Default::default()
+        }
+    }
+
     /// Find what changed in all folders since the last time, with new emails
     /// in `pending`, returning when it started. If this fails, nothing is
     /// taken for deleted.
@@ -135,19 +146,33 @@ impl Mail {
         let started_at = Instant::now();
         let is_listed =
             |name: &str| folders.iter().any(|folder| folder.name == name);
-        self.folders.retain(|name, _| is_listed(name));
+        self.unlisted.retain(|name, _| !is_listed(name));
         self.unreadable.retain(|place, _| is_listed(&place.folder));
         for folder in folders {
             self.sync_folder(connection, folder, since, authserv_id, index)
                 .await?;
         }
         self.is_careful = false;
+        let unlisted = self
+            .folders
+            .extract_if(|name, _| !is_listed(name))
+            .collect::<Vec<_>>();
         let found = self
             .folders
             .values()
             .flat_map(|copies| copies.by_uid.values())
             .map(|copy| &*copy.id)
             .collect::<HashSet<_>>();
+        for (name, copies) in unlisted {
+            // Unless it was only renamed
+            if copies.by_uid.values().any(|it| !found.contains(&*it.id)) {
+                log::warn!(
+                    "The mailbox no longer has folder {name}. Its emails count \
+                     as deleted in a day"
+                );
+                self.unlisted.insert(name, started_at);
+            }
+        }
         self.pending.retain(|id, _| found.contains(&**id));
         for (id, email) in &mut index.emails {
             if found.contains(&**id) {
@@ -365,11 +390,13 @@ impl Mail {
     }
 
     /// Whether some emails may not be known since they, or a folder, can't be
-    /// read. Such as one that seems to be deleted, but was moved there.
+    /// read or are gone. Such as one that seems to be deleted, but was moved there.
     pub fn may_miss_emails(&self) -> bool {
         self.unreadable
             .values()
-            .any(|it| it.since.elapsed() < BLOCKS_DELETING_FOR)
+            .map(|it| it.since)
+            .chain(self.unlisted.values().copied())
+            .any(|since| since.elapsed() < BLOCKS_DELETING_FOR)
     }
 }
 

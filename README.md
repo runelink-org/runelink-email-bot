@@ -39,7 +39,8 @@ Each of the `[[mailboxes]]` has these:
 
 - Each chain of replies is a post, and each email in it, received or sent, is a message. The first line of the message shows who it is from and when it arrived. A changed subject starts a new post.
 - A post is open while an email of its chain is in the inbox, and closed otherwise.
-- Email that you delete, or move to spam or trash, is deleted in Runelink within a few minutes, or a day if a folder or email can't be read, since it may have moved there. A post goes with its last email, unless someone wrote in it. If ten or more emails were posted and all are gone at once, the bot keeps them and logs an error instead.
+- Email that you delete, or move to spam or trash, is deleted in Runelink within a few minutes, or a day if a folder is gone or a folder or email can't be read, since it may have moved there. A post goes with its last email, unless someone wrote in it.
+- If ten or more emails, and over a quarter of them, are gone, the bot logs an error and deletes nothing until they are back. If you meant to delete them, stop the bot and run it with `--delete-missing` until its log says that they are gone, then start it as usual. Deleting their posts in Runelink also works.
 - Emails from your own address count as sent by you only if they are in the folder of sent emails, since anyone can put your address in `From`. Others are shown as `Unverified`, after a few minutes without one there, or a day if a folder or email can't be read.
 - Drafts, spam, and trash aren't posted, and neither is email from before the first import's `history_days`.
 - Bodies are plain text, and HTML is turned into text that shows where links lead. Text quoted at the end of a reply is left out if it is all of another email in the post, and added when that is deleted. Only the first 1 MiB of an email is read, and texts and titles that are longer than hosts allow (10,000 and 200 characters) are cut off.
