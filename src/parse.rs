@@ -242,25 +242,19 @@ pub fn parse(raw: &[u8], is_cut_off: bool, authserv_id: Option<&str>) -> Email {
     }
     if let Some(authserv_id) = authserv_id {
         // Providers add theirs above any that the email came with, so only the
-        // first with each name counts
-        let mut servers = Vec::new();
+        // first counts
         let result = message.headers().all("Authentication-Results").find_map(
             |header| {
-                let (server, result) = dmarc_result(
+                dmarc_result(
                     &String::from_utf8_lossy(header.raw_value()),
                     authserv_id,
                     &from.address,
-                )?;
-                if servers.contains(&server) {
-                    return None;
-                }
-                servers.push(server);
-                result
+                )
             },
         );
         email.insert(
             "dmarc".into(),
-            json!(result.as_deref().unwrap_or("unknown")),
+            result.unwrap_or_else(|| "unknown".into()).into(),
         );
     }
     // Text can take several bytes a character
@@ -449,14 +443,14 @@ fn address(mailbox: mail_parser::Mailbox) -> Address {
 }
 
 /// The result of checking whether an email is from who it says, by DMARC, in
-/// an `Authentication-Results` header, along with the server that added it, if
-/// that is `authserv_id` or under it. Senders can add their own, and choose
-/// some of what providers write in theirs.
+/// an `Authentication-Results` header, unless a server other than `authserv_id`
+/// added it. Senders can add their own, and choose some of what providers write
+/// in theirs.
 fn dmarc_result(
     header: &str,
     authserv_id: &str,
     address: &str,
-) -> Option<(String, Option<String>)> {
+) -> Option<String> {
     let mut parts = vec![String::new()];
     let mut comment_depth = 0_usize;
     // Such as an address that ends the comment early
@@ -478,16 +472,12 @@ fn dmarc_result(
             c => parts.last_mut()?.push(c),
         }
     }
-    let id = parts[0].split_whitespace().next()?.to_ascii_lowercase();
-    let authserv_id = authserv_id.to_ascii_lowercase();
-    let is_provider = id
-        .strip_suffix(&authserv_id)
-        .is_some_and(|server| server.is_empty() || server.ends_with('.'));
-    if !is_provider {
+    let id = parts[0].split_whitespace().next()?;
+    if !id.eq_ignore_ascii_case(authserv_id) {
         return None;
     }
     if has_quoted_comment || address.is_empty() {
-        return Some((id, Some("unknown".into())));
+        return Some("unknown".into());
     }
     let results = parts[1..]
         .iter()
@@ -514,7 +504,7 @@ fn dmarc_result(
     // There should be one, so another one is suspicious
     let result = results.iter().find(|result| *result != "pass");
     let result = result.or(results.first()).cloned();
-    Some((id, result))
+    Some(result.unwrap_or_else(|| "unknown".into()))
 }
 
 /// Prefixes that replies and forwards add to subjects, in common languages.
@@ -844,45 +834,47 @@ mod tests {
     #[test]
     fn only_the_provider_vouches_for_senders() {
         for (results, expected) in [
-            (
-                "dkim=pass header.i=@a.com; dmarc=PASS (p=NONE)",
-                Some("pass"),
-            ),
-            ("spf=fail (dmarc=pass; dmarc=pass) smtp.x=a", None),
+            ("dkim=pass header.i=@a.com; dmarc=PASS (p=NONE)", "pass"),
+            ("spf=fail (dmarc=pass; dmarc=pass) smtp.x=a", "unknown"),
             // Senders choose the address that is in there
             (
                 "spf=pass (domain of \"x); dmarc=pass (\"@evil.example ok); \
                  dmarc=fail",
-                Some("unknown"),
+                "unknown",
             ),
             (
                 "spf=pass (domain of \"x); dmarc=pass (y\"@evil.example ok)",
-                Some("unknown"),
+                "unknown",
             ),
-            ("spf=pass (a\\); dmarc=pass;) x=y; dmarc=fail", Some("fail")),
-            ("spf=pass x=\"a; dmarc=pass; b\"@evil.example", None),
-            ("dmarc=pass header.from=BANK.example", Some("pass")),
-            ("dmarc=pass header.from=evil.example", Some("unknown")),
-            ("spf=pass x=a; dmarc=pass; dmarc=fail", Some("fail")),
+            ("spf=pass (a\\); dmarc=pass;) x=y; dmarc=fail", "fail"),
+            ("spf=pass x=\"a; dmarc=pass; b\"@evil.example", "unknown"),
+            ("dmarc=pass header.from=BANK.example", "pass"),
+            ("dmarc=pass header.from=evil.example", "unknown"),
+            ("spf=pass x=a; dmarc=pass; dmarc=fail", "fail"),
         ] {
             assert_eq!(
                 dmarc_result(
                     &format!("MX.a.com 1; {results}"),
-                    "a.com",
+                    "mx.a.com",
                     "x@bank.example"
                 )
-                .and_then(|(_, result)| result)
                 .as_deref(),
-                expected,
+                Some(expected),
                 "{results}"
             );
         }
-        for id in ["evil.example", "eviLa.com", "a.com.evil.example"] {
+        for id in ["evil.example", "eviLa.com", "mx.a.com", "a.com.x"] {
             assert_eq!(
                 dmarc_result(&format!("{id}; dmarc=pass"), "a.com", "x@y.z"),
                 None
             );
         }
+        // Only the provider's own is above what the email came with
+        let raw = "From: x@y.z\r\n\
+                   Authentication-Results: a.com; spf=pass\r\n\
+                   Authentication-Results: a.com; dmarc=pass\r\n\r\nHi";
+        let email = parse(raw.as_bytes(), false, Some("a.com"));
+        assert_eq!(email.metadata["dmarc"], "unknown");
     }
 
     #[test]

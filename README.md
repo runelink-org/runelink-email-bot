@@ -33,7 +33,7 @@ Each of the `[[mailboxes]]` has these:
 | `history_days` | How many days of email to post at first, 90 by default. It has no effect once the forum exists. |
 | `imap` | The mail server's `host`, and if needed its `port` (993 by default) and `username` (the address by default). `insecure = true` connects to one on this machine without TLS. |
 | `folders` | What folders are for, if your provider doesn't say so and their names aren't English: `sent`, `drafts`, and a list of `excluded` ones. Use full names, such as `INBOX.Papierkorb`. |
-| `authserv_id` | The name that your provider gives itself at the start of the `Authentication-Results` headers of emails you receive. With it, messages have the provider's result of checking who emails are really from (DMARC). Only set it if your provider removes headers with this name that emails already came with. Gmail's is known. |
+| `authserv_id` | The name that your provider gives itself at the start of the `Authentication-Results` headers of emails you receive. With it, messages have the provider's result of checking who emails are really from (DMARC). It has to be the exact name in the header with `dmarc=`, and only the first header with it counts. Only set it if your provider removes headers with this name that emails already came with. Gmail's is known. |
 
 ## How emails appear
 
