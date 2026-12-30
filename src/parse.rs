@@ -9,10 +9,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::html;
+use crate::{host::MAX_MESSAGE_CHARS, html, sender};
 
-/// Longer texts are cut off, as they come many to a page.
-const MAX_BODY_CHARS: usize = 20_000;
+/// Longer texts are cut off, to fit in a message below the sender.
+const MAX_BODY_CHARS: usize = MAX_MESSAGE_CHARS - sender::MAX_ADDED_CHARS;
 /// How long to read an email's HTML before leaving out the rest, which only
 /// crafted ones take.
 const MAX_HTML_TIME: Duration = Duration::from_secs(2);
@@ -20,8 +20,9 @@ const MAX_HTML_TIME: Duration = Duration::from_secs(2);
 /// stays far below its limit.
 const MAX_RECIPIENTS: usize = 50;
 const MAX_ATTACHMENTS: usize = 50;
-const MAX_NAME_CHARS: usize = 200;
-pub const MAX_SUBJECT_CHARS: usize = 500;
+pub const MAX_NAME_CHARS: usize = 200;
+pub const MAX_ADDRESS_CHARS: usize = 320;
+const MAX_SUBJECT_CHARS: usize = 500;
 /// Below the limit for all metadata of a message.
 const MAX_METADATA_BYTES: usize = 48 * 1024;
 /// The most emails that one can refer to. More are only sent on purpose.
@@ -309,14 +310,17 @@ fn body(message: &mail_parser::Message) -> (String, bool) {
     if text.is_empty() {
         text = render(message.html_body().collect());
     }
-    match text.char_indices().nth(MAX_BODY_CHARS) {
-        Some((end, _)) => {
-            text.truncate(end);
-            text.push('…');
-            (text, true)
-        }
+    match cut_off(&text, MAX_BODY_CHARS) {
+        Some(start) => (start, true),
         None => (text, is_cut_off),
     }
+}
+
+/// The start of a text that is longer than `max_chars`, which it fits in.
+fn cut_off(text: &str, max_chars: usize) -> Option<String> {
+    text.char_indices().nth(max_chars)?;
+    let start = text.chars().take(max_chars - 1);
+    Some(start.chain(['…']).collect())
 }
 
 /// Normalize line breaks and spaces, and drop what the database can't store
@@ -377,10 +381,7 @@ pub fn clean_line(text: &str, max_chars: usize) -> String {
         .filter(|word| !word.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
-    match words.char_indices().nth(max_chars) {
-        Some((end, _)) => format!("{}…", &words[..end]),
-        None => words,
-    }
+    cut_off(&words, max_chars).unwrap_or(words)
 }
 
 fn clean_name(name: &str) -> String {
@@ -389,7 +390,7 @@ fn clean_name(name: &str) -> String {
 
 /// Addresses compare without case, as every common provider treats them.
 fn clean_address(address: &str) -> String {
-    let address = clean_line(address, 320).to_lowercase();
+    let address = clean_line(&address.to_lowercase(), MAX_ADDRESS_CHARS);
     address.trim_end_matches('.').into()
 }
 
@@ -703,6 +704,47 @@ mod tests {
         assert_eq!(email.body, "one\n\ntwo");
         let stored = serde_json::to_string(&email).unwrap();
         assert!(!stored.contains("\\u0000"), "{stored}");
+    }
+
+    #[test]
+    fn long_emails_fit_in_a_message() {
+        use crate::sender::{Origin, show};
+        use runelink_types::{Host, NewMessage, UserRef};
+        use time::OffsetDateTime;
+
+        // These take several bytes each, and İ is longer in lower case
+        for (letter, origin) in [
+            ("İ", Origin::Received),
+            ("😀", Origin::Received),
+            ("a", Origin::Received),
+            ("a", Origin::Unverified),
+        ] {
+            let long = letter.repeat(30_000);
+            let email = parse_text(&format!(
+                "From: \"{}\" <{}@b.c>\n\n{long}",
+                letter.repeat(300),
+                letter.repeat(150),
+            ));
+            assert_eq!(email.metadata["truncated"], true);
+            assert_eq!(email.body.chars().count(), MAX_BODY_CHARS);
+            assert!(email.from.address.ends_with("@b.c"));
+            let mut message = NewMessage {
+                author: UserRef::new("b".into(), Host::parse("b.c").unwrap()),
+                body: email.body,
+                reply_to: None,
+                metadata: None,
+                idempotency_key: None,
+            };
+            let time = OffsetDateTime::UNIX_EPOCH;
+            show(&mut message, &email.from, origin, time);
+            assert!(message.body.chars().count() <= MAX_MESSAGE_CHARS);
+        }
+        let most = "😀".repeat(MAX_BODY_CHARS);
+        let email = parse_text(&format!("From: a@b.c\n\n{most}"));
+        assert_eq!(email.body, most);
+        assert!(email.metadata.get("truncated").is_none());
+        assert_eq!(clean_line("abcd", 4), "abcd");
+        assert_eq!(clean_line("abcde", 4), "abc…");
     }
 
     #[test]

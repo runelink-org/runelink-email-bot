@@ -17,7 +17,7 @@ use time::OffsetDateTime;
 
 use crate::{
     config::MailboxConfig,
-    host::{Host, HostError, HostResult, request},
+    host::{Host, HostError, HostResult, MAX_TITLE_CHARS, request},
     imap::{Folder, FolderKind},
     index::{EmailId, Identity, Index},
     parse,
@@ -72,6 +72,7 @@ impl Forum {
         let mut emails = mail
             .pending
             .iter()
+            .filter(|(_, pending)| pending.is_due())
             .filter_map(|(id, pending)| {
                 let location = locations.get(&**id)?;
                 let is_sent = folders.iter().any(|folder| {
@@ -96,18 +97,41 @@ impl Forum {
         emails.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
         let mut count = 0;
         for (_, id, origin) in emails {
-            let Some(pending) = mail.pending.get(&id) else {
+            let Some(pending) = mail.pending.get_mut(&id) else {
                 continue;
             };
+            pending.start_try();
+            if !pending.is_due() {
+                log::warn!(
+                    "Posting the email of {} that arrived at {} failed several \
+                     times. If it fails again, others go first",
+                    config.address,
+                    pending.received_at
+                );
+            }
             match self.post_email(&id, pending, origin).await {
                 Ok(()) => {
                     count += 1;
                     mail.pending.remove(&id);
                 }
-                // One that can't be posted doesn't hold up the others, and is
-                // tried again the next time
+                // One that can't be posted doesn't hold up the others
                 Err(error) if error.is_isolated() => {
-                    log::error!("Failed to post email {id}: {error}");
+                    if error.refusal() == Some(&HostErrorKind::BadRequest) {
+                        pending.give_up();
+                    } else {
+                        pending.postpone();
+                    }
+                    let next = if pending.is_given_up() {
+                        "It is left out until the bot starts again"
+                    } else {
+                        "It is tried again later"
+                    };
+                    log::error!(
+                        "Failed to post the email of {} that arrived at {}: \
+                         {error}. {next}",
+                        config.address,
+                        pending.received_at
+                    );
                 }
                 Err(error) => return Err(error),
             }
@@ -199,7 +223,7 @@ impl Forum {
         mut message: NewMessage,
         related: Option<ServerThreadId>,
     ) -> HostResult<()> {
-        let title = pending.email.subject.clone();
+        let title = title(pending.email.subject.as_deref());
         let metadata = related.map(|thread_id| {
             let email = json!({ "related_thread_id": thread_id });
             Metadata::from_iter([("email".to_string(), email)])
@@ -214,11 +238,7 @@ impl Forum {
                     new_thread: Box::new(NewServerThread {
                         starter_message_id: None,
                         starter_message: Some(message.clone()),
-                        title: Some(
-                            title
-                                .clone()
-                                .unwrap_or_else(|| "(no subject)".into()),
-                        ),
+                        title: Some(title.clone()),
                         metadata: metadata.clone(),
                         first_message: None,
                     }),
@@ -521,6 +541,11 @@ impl Forum {
             ClientWsReply::MessagesGetById(message) => message
         )
     }
+}
+
+/// The metadata has the whole subject, which replies are compared with.
+fn title(subject: Option<&str>) -> String {
+    parse::clean_line(subject.unwrap_or("(no subject)"), MAX_TITLE_CHARS)
 }
 
 /// The same for the same email in the same forum, so that the host refuses to

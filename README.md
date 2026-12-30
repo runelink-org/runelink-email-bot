@@ -42,7 +42,7 @@ Each of the `[[mailboxes]]` has these:
 - Email that you delete, or move to spam or trash, is deleted in Runelink within a few minutes, or a day if a folder or email can't be read, since it may have moved there. A post goes with its last email, unless someone wrote in it. If ten or more emails were posted and all are gone at once, the bot keeps them and logs an error instead.
 - Emails from your own address count as sent by you only if they are in the folder of sent emails, since anyone can put your address in `From`. Others are shown as `Unverified`, after a few minutes without one there, or a day if a folder or email can't be read.
 - Drafts, spam, and trash aren't posted, and neither is email from before the first import's `history_days`.
-- Bodies are plain text, and HTML is turned into text that shows where links lead. Text quoted at the end of a reply is left out if another email in the post starts with all of it. Only the first 1 MiB of an email is read.
+- Bodies are plain text, and HTML is turned into text that shows where links lead. Text quoted at the end of a reply is left out if another email in the post starts with all of it. Only the first 1 MiB of an email is read, and texts and titles that are longer than hosts allow (10,000 and 200 characters) are cut off.
 
 Clients that show more than text can use the `email` object in metadata:
 
@@ -56,6 +56,7 @@ Treat all of it as untrusted: anyone can send an email with any text, including 
 - **The mailbox decides.** What you close, reopen, or delete in Runelink goes back to how it is in the mailbox. Change it in your mail client instead.
 - There is no way to send or draft emails yet. Messages that others write in a post stay in Runelink, and writing one in a closed post opens it only until the next sync.
 - Attachments are only listed.
+- An email that the host refuses as invalid is left out until the bot starts again, and so is one that fails for another reason ten times, over about eight hours. Others are still posted, and the log has an error.
 - Emails are in the order they were posted. One that turns up late, such as from the trash, comes last.
 - The bot keeps no files, so it reads its forums and the headers of all recent emails whenever it starts. It also reads its forums again after losing the connection to the host.
 - Whoever operates the server's host can read the emails.

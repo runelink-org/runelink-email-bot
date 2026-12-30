@@ -7,9 +7,14 @@ use time::{
     OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339,
 };
 
-use crate::parse::Address;
+use crate::parse::{self, Address};
 
 const GAP: &str = "\n\n";
+
+/// The most characters that [`show`] adds to a message: a name, an address, and
+/// some more.
+pub const MAX_ADDED_CHARS: usize =
+    parse::MAX_NAME_CHARS + parse::MAX_ADDRESS_CHARS + 80;
 
 /// Whether an email is from the mailbox itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

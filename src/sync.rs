@@ -26,6 +26,15 @@ const LEFT_OUT_FOR: Duration = Duration::from_secs(60 * 60);
 /// it may have been moved there.
 const BLOCKS_DELETING_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// How often to try to post an email, which takes about eight hours, until the
+/// bot starts again.
+const MAX_TRIES: u32 = 10;
+/// How often in a row an email is tried before those after it if the connection
+/// ends each time.
+const TRIES_IN_ORDER: u32 = 3;
+/// Doubled for each try.
+const RETRY_DELAY: Duration = Duration::from_secs(30);
+
 /// A folder, or an email in it by the validity of its UID and the UID.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Place {
@@ -56,6 +65,56 @@ pub struct Pending {
     pub fingerprint: String,
     pub received_at: OffsetDateTime,
     pub email: Email,
+    tries: u32,
+    /// Posting it is left out until then.
+    retry_at: Option<Instant>,
+}
+
+impl Pending {
+    fn new(
+        fingerprint: String,
+        received_at: OffsetDateTime,
+        email: Email,
+    ) -> Self {
+        Self {
+            fingerprint,
+            received_at,
+            email,
+            tries: 0,
+            retry_at: None,
+        }
+    }
+
+    /// Whether to try to post it now.
+    pub fn is_due(&self) -> bool {
+        !self.is_given_up()
+            && self.retry_at.is_none_or(|time| time <= Instant::now())
+    }
+
+    pub fn is_given_up(&self) -> bool {
+        self.tries >= MAX_TRIES
+    }
+
+    /// Count a try before it starts, since it may end with the connection. One
+    /// that this happens to again and again may be the cause, so it no longer
+    /// holds up others.
+    pub fn start_try(&mut self) {
+        self.tries += 1;
+        if self.tries >= TRIES_IN_ORDER {
+            self.postpone();
+        }
+    }
+
+    /// Wait longer after each try.
+    pub fn postpone(&mut self) {
+        let delay = RETRY_DELAY * 2u32.pow(self.tries.min(MAX_TRIES));
+        self.retry_at = Some(Instant::now() + delay);
+    }
+
+    /// Don't try again, since the host would refuse it again.
+    pub fn give_up(&mut self) {
+        self.tries = MAX_TRIES;
+    }
 }
 
 /// Where an email is.
@@ -269,10 +328,8 @@ impl Mail {
         let id = parse::hex(&parse::text_hash(&email, &fingerprint));
         self.ids.insert(fingerprint_text.clone(), id.clone());
         if !index.emails.contains_key(&id) {
-            self.pending.entry(id.clone()).or_insert(Pending {
-                fingerprint: fingerprint_text,
-                received_at,
-                email,
+            self.pending.entry(id.clone()).or_insert_with(|| {
+                Pending::new(fingerprint_text, received_at, email)
             });
         }
         Ok(id)
@@ -341,5 +398,42 @@ impl std::fmt::Display for Place {
             write!(f, "email {uid} in ")?;
         }
         write!(f, "folder {}", self.folder)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pending() -> Pending {
+        let email = parse::parse(b"From: a@b.c\n\nHi", false, None);
+        Pending::new("a".into(), OffsetDateTime::UNIX_EPOCH, email)
+    }
+
+    #[test]
+    fn emails_are_not_tried_forever() {
+        // One that a lost connection interrupts keeps its place at first
+        let mut email = pending();
+        for _ in 1..TRIES_IN_ORDER {
+            email.start_try();
+            assert!(email.is_due());
+        }
+        email.start_try();
+        assert!(!email.is_due() && !email.is_given_up());
+
+        let mut email = pending();
+        for _ in 0..MAX_TRIES {
+            assert!(email.is_due());
+            email.start_try();
+            email.postpone();
+            assert!(!email.is_due());
+            email.retry_at = Some(Instant::now());
+        }
+        assert!(email.is_given_up() && !email.is_due());
+
+        let mut email = pending();
+        email.start_try();
+        email.give_up();
+        assert!(!email.is_due());
     }
 }

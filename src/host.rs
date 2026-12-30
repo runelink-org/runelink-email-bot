@@ -17,6 +17,10 @@ use crate::config::Account;
 /// How long the host may take to connect or reply.
 const TIMEOUT: Duration = Duration::from_secs(60);
 
+/// The most characters (`char`s) that hosts take in a title and a message.
+pub const MAX_TITLE_CHARS: usize = 200;
+pub const MAX_MESSAGE_CHARS: usize = 10_000;
+
 #[derive(Debug, thiserror::Error)]
 pub enum HostError {
     #[error("{0}")]
