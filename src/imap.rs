@@ -1,4 +1,5 @@
-//! Reading and changing a mailbox over IMAP.
+//! Reading a mailbox over IMAP. Nothing here can change it: folders are only
+//! opened with `EXAMINE`, and emails are only read with `BODY.PEEK`.
 
 use std::{collections::HashSet, fmt::Debug, sync::Arc, time::Duration};
 
@@ -19,8 +20,7 @@ use tokio::{
 };
 use tokio_rustls::{TlsConnector, rustls};
 
-use super::settings::{FolderNames, Login};
-use crate::peer_policy::PeerPolicy;
+use crate::config::{FolderNames, Login};
 
 /// How long the server may take over a command, or over a batch of emails.
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -71,7 +71,7 @@ fn is_unreadable(error: &Error) -> bool {
     }
 }
 
-type ImapResult<T> = Result<T, ImapError>;
+pub type ImapResult<T> = Result<T, ImapError>;
 
 /// What the server says in a response, which errors have in debug format.
 fn text_of(response: &str) -> &str {
@@ -90,7 +90,6 @@ pub enum FolderKind {
     Inbox,
     Sent,
     Drafts,
-    Archive,
     /// Has every email, along with the folders it is in.
     All,
     Other,
@@ -148,8 +147,16 @@ async fn limited<T, E: Into<ImapError>>(
 }
 
 impl Connection {
-    pub async fn open(login: &Login, policy: PeerPolicy) -> ImapResult<Self> {
-        let stream = limited(TIMEOUT, connect(login, policy)).await?;
+    pub async fn open(login: &Login) -> ImapResult<Self> {
+        let stream = limited(TIMEOUT, connect(login)).await?;
+        Self::log_in(stream, &login.username, login.password.expose()).await
+    }
+
+    async fn log_in(
+        stream: Box<dyn Stream>,
+        username: &str,
+        password: &str,
+    ) -> ImapResult<Self> {
         let mut client = Client::new(stream);
         limited(TIMEOUT, async {
             client.read_response().await?.ok_or(Error::ConnectionLost)
@@ -157,7 +164,7 @@ impl Connection {
         .await?;
         let mut session = limited(TIMEOUT, async {
             client
-                .login(&login.username, &login.password)
+                .login(username, password)
                 .await
                 .map_err(|(error, _)| match error {
                     Error::No(response) | Error::Bad(response) => {
@@ -177,7 +184,7 @@ impl Connection {
         })
     }
 
-    /// The folders, without spam and trash.
+    /// The folders, without drafts, spam, and trash.
     pub async fn folders(
         &mut self,
         names: &FolderNames,
@@ -208,8 +215,6 @@ impl Connection {
                     FolderKind::Sent
                 } else if names.drafts.as_ref() == Some(&title) {
                     FolderKind::Drafts
-                } else if names.archive.as_ref() == Some(&title) {
-                    FolderKind::Archive
                 } else {
                     folder_kind(&title, delimiter, &list.name_attributes)
                 };
@@ -226,8 +231,7 @@ impl Connection {
                 .excluded
                 .iter()
                 .chain(&names.sent)
-                .chain(&names.drafts)
-                .chain(&names.archive);
+                .chain(&names.drafts);
             for name in names {
                 if !folders.iter().any(|folder| folder.title == *name) {
                     log::warn!("The mailbox has no folder `{name}`");
@@ -235,8 +239,10 @@ impl Connection {
             }
         }
         folders.retain(|folder| {
-            !matches!(folder.kind, FolderKind::Excluded | FolderKind::Unused)
-                && !excluded.iter().any(|name| folder.name.starts_with(name))
+            !matches!(
+                folder.kind,
+                FolderKind::Drafts | FolderKind::Excluded | FolderKind::Unused
+            ) && !excluded.iter().any(|name| folder.name.starts_with(name))
         });
         Ok(folders)
     }
@@ -248,18 +254,6 @@ impl Connection {
         &mut self,
         timeout: Duration,
         command: String,
-        read: impl FnMut(&Response) -> Option<T>,
-    ) -> ImapResult<Vec<T>> {
-        self.run_with(timeout, command, None, read).await
-    }
-
-    /// Run a command that may end with the size of a text, which is sent once
-    /// the server asks for it.
-    async fn run_with<T>(
-        &mut self,
-        timeout: Duration,
-        command: String,
-        mut text: Option<&str>,
         mut read: impl FnMut(&Response) -> Option<T>,
     ) -> ImapResult<Vec<T>> {
         limited(timeout, async {
@@ -283,11 +277,6 @@ impl Connection {
                             _ => Err(Error::Bad(reason())),
                         };
                     }
-                    Response::Continue { .. } => {
-                        if let Some(text) = text.take() {
-                            self.session.run_command_untagged(text).await?;
-                        }
-                    }
                     response => found.extend(read(response)),
                 }
             }
@@ -296,17 +285,13 @@ impl Connection {
         .await
     }
 
-    /// Open a folder with `SELECT`, or `EXAMINE` to only read it, returning how
-    /// many emails it has and what its UIDs are valid for.
-    async fn open_with(
-        &mut self,
-        command: &str,
-        folder: &str,
-    ) -> ImapResult<(u32, u32)> {
-        let name = quoted(folder)?;
+    /// Open a folder to only read it, returning how many emails it has and what
+    /// its UIDs are valid for.
+    async fn examine(&mut self, folder: &Folder) -> ImapResult<(u32, u32)> {
+        let name = quoted(&folder.name)?;
         let mut exists = None;
         let mut uid_validity = None;
-        self.run(TIMEOUT, format!("{command} {name}"), |response| {
+        self.run(TIMEOUT, format!("EXAMINE {name}"), |response| {
             match response {
                 Response::MailboxData(MailboxDatum::Exists(count)) => {
                     exists = Some(*count);
@@ -334,8 +319,7 @@ impl Connection {
         folder: &Folder,
         since: Date,
     ) -> ImapResult<FolderState> {
-        let (exists, uid_validity) =
-            self.open_with("EXAMINE", &folder.name).await?;
+        let (exists, uid_validity) = self.examine(folder).await?;
         let since = since
             .format(format_description!(
                 "[day padding:none]-[month repr:short]-[year]"
@@ -414,47 +398,6 @@ impl Connection {
         Ok(emails.into_iter().next())
     }
 
-    /// Save an email in a folder, unless it already has one with the same ID.
-    pub async fn save(
-        &mut self,
-        folder: &str,
-        header_id: &str,
-        content: &str,
-        flags: &str,
-    ) -> ImapResult<()> {
-        let (exists, _) = self.open_with("EXAMINE", folder).await?;
-        let query = format!("HEADER Message-ID \"{header_id}\"");
-        if exists == 0 || self.search(&query).await?.is_empty() {
-            let size = content.len();
-            let command =
-                format!("APPEND {} {flags} {{{size}}}", quoted(folder)?);
-            self.run_with(TIMEOUT, command, Some(content), |_| None::<()>)
-                .await?;
-        }
-        Ok(())
-    }
-
-    /// Open a folder to change it, returning what its UIDs are valid for.
-    pub async fn select(&mut self, folder: &str) -> ImapResult<u32> {
-        let (_, uid_validity) = self.open_with("SELECT", folder).await?;
-        Ok(uid_validity)
-    }
-
-    /// Move emails from the open folder to another, or copy them. Some servers
-    /// can move them without saying so, such as iCloud's.
-    pub async fn move_emails(
-        &mut self,
-        uids: &[u32],
-        to: &str,
-        keep: bool,
-    ) -> ImapResult<()> {
-        let command = if keep { "COPY" } else { "MOVE" };
-        let command =
-            format!("UID {command} {} {}", uid_set(uids), quoted(to)?);
-        self.run(TIMEOUT, command, |_| None::<()>).await?;
-        Ok(())
-    }
-
     /// Responses without what `read` needs are left out, since servers can
     /// also tell about other changes to emails in them.
     async fn fetch<T>(
@@ -483,7 +426,7 @@ impl Connection {
             tokio::time::sleep(timeout).await;
             return Ok((self, false));
         }
-        self.open_with("EXAMINE", &folder.name).await?;
+        self.examine(folder).await?;
         let mut idle = self.session.idle();
         limited(TIMEOUT, idle.init()).await?;
         let (response, _interrupt) = idle.wait_with_timeout(timeout);
@@ -501,16 +444,11 @@ impl Connection {
     }
 }
 
-async fn connect(
-    login: &Login,
-    policy: PeerPolicy,
-) -> ImapResult<Box<dyn Stream>> {
+async fn connect(login: &Login) -> ImapResult<Box<dyn Stream>> {
     let failed = |error: std::io::Error| ImapError::Connect(error.to_string());
-    let addresses = policy
-        .lookup((&*login.host, login.port))
+    let stream = TcpStream::connect((&*login.host, login.port))
         .await
         .map_err(failed)?;
-    let stream = TcpStream::connect(&*addresses).await.map_err(failed)?;
     if login.insecure {
         return Ok(Box::new(stream));
     }
@@ -602,7 +540,6 @@ fn folder_kind(
         }
         NameAttribute::Sent => Some(FolderKind::Sent),
         NameAttribute::All => Some(FolderKind::All),
-        NameAttribute::Archive => Some(FolderKind::Archive),
         _ => None,
     });
     let name = title.to_lowercase();
@@ -616,7 +553,6 @@ fn folder_kind(
         | "junk" | "junk email" | "junk e-mail" | "spam" | "bulk"
         | "bulk mail" => FolderKind::Excluded,
         "drafts" | "draft" => FolderKind::Drafts,
-        "archive" | "archives" => FolderKind::Archive,
         "sent" | "sent items" | "sent messages" | "sent mail" => {
             FolderKind::Sent
         }
@@ -673,6 +609,8 @@ fn decode_utf7(name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
     use super::*;
 
     #[test]
@@ -725,10 +663,66 @@ mod tests {
             ("Papierkorb", vec![NameAttribute::Trash], Excluded),
             ("INBOX.Sent", vec![], Sent),
             ("Entwürfe", vec![NameAttribute::Drafts], Drafts),
-            ("INBOX.Archive", vec![], Archive),
+            ("INBOX.Archive", vec![], Other),
             ("Work.Drafts", vec![], Other),
         ] {
             assert_eq!(kind(title, &attributes), expected, "{title}");
+        }
+    }
+
+    /// Read an inbox with one email from a server that gives this answer, or
+    /// ends the connection, to the first command that contains `word`.
+    async fn read_inbox(
+        word: &'static str,
+        answer: Option<&'static str>,
+    ) -> ImapResult<usize> {
+        let (ours, theirs) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let (read, mut write) = tokio::io::split(theirs);
+            let mut commands = BufReader::new(read).lines();
+            write.write_all(b"* OK hi\r\n").await?;
+            while let Some(command) = commands.next_line().await? {
+                let (tag, command) = command.split_once(' ').unwrap();
+                let data = match command.split_whitespace().next().unwrap() {
+                    "CAPABILITY" => "* CAPABILITY IMAP4rev1\r\n",
+                    "LIST" => "* LIST () \"/\" INBOX\r\n",
+                    "EXAMINE" => "* 1 EXISTS\r\n* OK [UIDVALIDITY 7] valid\r\n",
+                    "UID" => "* SEARCH 5\r\n",
+                    _ => "",
+                };
+                let answer = match answer {
+                    _ if !command.contains(word) => {
+                        format!("{data}{tag} OK\r\n")
+                    }
+                    Some(answer) => format!("{tag} {answer}\r\n"),
+                    // Some data may still arrive before
+                    None => {
+                        write.write_all(data.as_bytes()).await?;
+                        break;
+                    }
+                };
+                write.write_all(answer.as_bytes()).await?;
+            }
+            std::io::Result::Ok(())
+        });
+        let mut connection =
+            Connection::log_in(Box::new(ours), "me", "password").await?;
+        let folders = connection.folders(&FolderNames::default()).await?;
+        let since = Date::from_calendar_date(2026, time::Month::May, 1);
+        let state = connection.open_folder(&folders[0], since.unwrap()).await?;
+        Ok(state.uids.len())
+    }
+
+    #[tokio::test]
+    async fn failures_never_look_like_an_empty_folder() {
+        assert_eq!(read_inbox("nothing", None).await.unwrap(), 1);
+        for word in ["LIST", "EXAMINE", "UNDRAFT SEEN", "SEARCH"] {
+            for answer in ["NO busy", "BAD busy"] {
+                let error = read_inbox(word, Some(answer)).await.unwrap_err();
+                assert!(error.is_refusal(), "{word}: {error}");
+            }
+            let error = read_inbox(word, None).await.unwrap_err();
+            assert!(!error.is_refusal(), "{word}: {error}");
         }
     }
 }

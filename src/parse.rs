@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::html;
+use crate::html;
 
 /// Longer texts are cut off, as they come many to a page.
 const MAX_BODY_CHARS: usize = 20_000;
@@ -26,11 +26,13 @@ pub const MAX_SUBJECT_CHARS: usize = 500;
 const MAX_METADATA_BYTES: usize = 48 * 1024;
 /// The most emails that one can refer to. More are only sent on purpose.
 const MAX_REFERENCES: usize = 200;
+/// They go in the metadata too, next to `MAX_METADATA_BYTES`.
+const MAX_REFERENCES_BYTES: usize = 6 * 1024;
 /// IDs that are longer are only sent on purpose, and can't be indexed.
 const MAX_ID_BYTES: usize = 998;
 
-/// An email, as it is stored until it is posted.
-#[derive(Debug, Serialize, Deserialize)]
+/// An email, as it is kept until it is posted.
+#[derive(Debug, Serialize)]
 pub struct Email {
     pub header_id: Option<String>,
     /// The emails it follows, nearest first.
@@ -100,6 +102,10 @@ fn hash<'a>(parts: impl IntoIterator<Item = &'a str>) -> [u8; 32] {
     hash.finalize().into()
 }
 
+pub fn hex(hash: &[u8; 32]) -> String {
+    hash.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// Who an email says it is from, unless it isn't clear.
 fn sender(message: &mail_parser::Message) -> Address {
     let Some(from) = message.from() else {
@@ -163,14 +169,17 @@ pub fn parse(raw: &[u8], is_cut_off: bool, authserv_id: Option<&str>) -> Email {
     };
     let header_id = message.message_id().and_then(clean_id);
     let mut references = Vec::new();
+    let mut references_bytes = 0;
     for id in ids(message.in_reply_to(), false)
         .into_iter()
         .chain(ids(message.references(), true))
     {
         if references.len() < MAX_REFERENCES
+            && references_bytes + id.len() <= MAX_REFERENCES_BYTES
             && !references.contains(&id)
             && header_id.as_ref() != Some(&id)
         {
+            references_bytes += id.len();
             references.push(id);
         }
     }
@@ -515,18 +524,6 @@ pub fn text_hash(email: &Email, fingerprint: &[u8; 32]) -> [u8; 32] {
     hash([&*email.body, &references, &json!(metadata).to_string()])
 }
 
-/// The subject of a reply to an email with this one.
-pub fn reply_subject(subject: &str) -> String {
-    let is_reply = subject
-        .get(..3)
-        .is_some_and(|start| start.eq_ignore_ascii_case("re:"));
-    if is_reply {
-        subject.into()
-    } else {
-        format!("Re: {subject}").trim_end().into()
-    }
-}
-
 /// A subject without what replies change about it, to compare it.
 pub fn base_subject(subject: &str) -> String {
     let mut subject = subject.trim();
@@ -549,10 +546,11 @@ pub fn base_subject(subject: &str) -> String {
 }
 
 /// Where the text that a reply quotes at its end starts, if another email of
-/// its chain starts with all of it. If only a part is quoted, which part says
-/// something. `others` have those with what they quote. Lines
-/// that introduce the quote stay, since nothing else has them.
-pub fn known_quote_start(body: &str, others: &[String]) -> Option<usize> {
+/// its chain starts with all of it, along with which of `others` that is. If
+/// only a part is quoted, which part says something. `others` have those with
+/// what they quote. Lines that introduce the quote stay, since nothing else has
+/// them.
+pub fn known_quote(body: &str, others: &[String]) -> Option<(usize, usize)> {
     let mut offset = 0;
     let lines = body
         .split_inclusive('\n')
@@ -588,12 +586,14 @@ pub fn known_quote_start(body: &str, others: &[String]) -> Option<usize> {
     lines[first..]
         .iter()
         .take(count)
-        .map(|(start, _)| *start)
-        .find(|start| {
+        .find_map(|(start, _)| {
             let quote = words(&body[*start..]);
-            quote != " " && others.iter().any(|other| other.starts_with(&quote))
+            let other = (quote != " ").then(|| {
+                others.iter().position(|it| it.starts_with(&quote))
+            })??;
+            Some((*start, other))
         })
-        .filter(|start| !body[..*start].trim().is_empty())
+        .filter(|(start, _)| !body[..*start].trim().is_empty())
 }
 
 #[cfg(test)]
@@ -711,12 +711,17 @@ mod tests {
             .map(|n| format!("\"{}\" <{n}@example.com>", "n".repeat(100)))
             .collect::<Vec<_>>()
             .join(",\n ");
+        let references = (0..500)
+            .map(|n| format!("<{n}-{}@example.com>", "r".repeat(100)))
+            .collect::<Vec<_>>()
+            .join("\n ");
         let email = parse_text(&format!(
             "From: a@b.c\nTo: {many}\nCc: {many}\nReply-To: {many}\n\
-             Subject: {}\n\n{}",
+             References: {references}\nSubject: {}\n\n{}",
             "s".repeat(10_000),
             "é".repeat(100_000),
         ));
+        assert!(email.references.concat().len() <= MAX_REFERENCES_BYTES);
         assert_eq!(email.metadata["to_count"], 5_000);
         assert_eq!(email.metadata["truncated"], true);
         let mut metadata = Metadata::new();
@@ -835,7 +840,7 @@ mod tests {
                 "Ok\n\nFrom: A\nSent: Monday\nTo: B\nSubject: Re: Cost",
             ),
         ] {
-            let start = known_quote_start(body, &others).unwrap();
+            let (start, _) = known_quote(body, &others).unwrap();
             assert_eq!(body[..start].trim_end(), visible);
         }
         for body in [
@@ -853,7 +858,7 @@ mod tests {
             "Ok\nWhat does it cost?",
             "> What does it cost?",
         ] {
-            assert_eq!(known_quote_start(body, &others), None, "{body}");
+            assert_eq!(known_quote(body, &others), None, "{body}");
         }
     }
 }
