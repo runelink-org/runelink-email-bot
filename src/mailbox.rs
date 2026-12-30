@@ -1,0 +1,301 @@
+//! Syncs a mailbox to its forum for as long as the bot runs.
+
+use std::{
+    convert::Infallible,
+    time::{Duration, Instant},
+};
+
+use runelink_types::{
+    ClientWsReply, ClientWsRequest, NewServerChannel, ServerChannel,
+    ServerChannelId, ServerChannelKind, ServerRole, ServerVisibility, UserRef,
+    metadata::Metadata,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use time::{Date, OffsetDateTime};
+
+use crate::{
+    config::{Account, MailboxConfig},
+    host::{Host, HostError, request},
+    imap::{Connection, FolderKind, ImapError},
+    index::Index,
+    post::Forum,
+    sync::Mail,
+};
+
+/// How long to at least leave the server alone between syncs.
+const PAUSE: Duration = Duration::from_secs(1);
+/// How long to wait after a failure, which doubles each time.
+const MIN_RETRY_DELAY: Duration = Duration::from_secs(5);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
+/// Trying a wrong password often can lock the account.
+const REFUSED_RETRY_DELAY: Duration = Duration::from_secs(300);
+
+#[derive(Debug, thiserror::Error)]
+enum Error {
+    #[error("mail server: {0}")]
+    Imap(#[from] ImapError),
+    #[error("host: {0}")]
+    Host(#[from] HostError),
+    /// Someone has to change something first.
+    #[error("{0}")]
+    Setup(String),
+}
+
+type Result<T> = std::result::Result<T, Error>;
+
+/// What a forum's metadata says about its mailbox.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Mailbox {
+    address: String,
+    /// The bot that posts in it, since another wouldn't know which emails are
+    /// there.
+    bot: UserRef,
+    /// Emails from before this day stay in the mailbox only. It is fixed, so
+    /// that emails don't leave the forum as they get older.
+    synced_since: Date,
+}
+
+pub struct Syncer {
+    account: Account,
+    config: MailboxConfig,
+    /// Once it was found.
+    forum_id: Option<ServerChannelId>,
+    mail: Mail,
+    retry_delay: Duration,
+}
+
+impl Syncer {
+    pub fn new(account: Account, config: MailboxConfig) -> Self {
+        Self {
+            account,
+            config,
+            forum_id: None,
+            mail: Mail::default(),
+            retry_delay: MIN_RETRY_DELAY,
+        }
+    }
+
+    pub async fn run(&mut self) -> Infallible {
+        loop {
+            let Err(error) = self.run_signed_in().await;
+            self.wait_after(&error).await;
+        }
+    }
+
+    async fn wait_after(&mut self, error: &Error) {
+        let delay = match error {
+            Error::Setup(_)
+            | Error::Host(HostError::SignIn(_))
+            | Error::Imap(ImapError::Login(_)) => REFUSED_RETRY_DELAY,
+            _ => self.retry_delay,
+        };
+        log::warn!(
+            "Syncing {} stopped and starts again in {} s: {error}",
+            self.config.address,
+            delay.as_secs()
+        );
+        tokio::time::sleep(delay).await;
+        self.retry_delay = (self.retry_delay * 2).min(MAX_RETRY_DELAY);
+    }
+
+    /// Sync until the connection to the host ends. Whatever the bot missed
+    /// until it signs in again is found by reading the forum and the mailbox
+    /// again.
+    async fn run_signed_in(&mut self) -> Result<Infallible> {
+        let (host, mut lost) = Host::sign_in(&self.account).await?;
+        let (channel, synced_since) = self.find_forum(&host).await?;
+        let index = Index::load(&host, &channel).await?;
+        log::info!(
+            "Signed in as {} for {}, with {} emails in {} posts",
+            host.bot,
+            self.config.address,
+            index.emails.len(),
+            index.chains.len()
+        );
+        self.mail.forget_unposted(&index);
+        let mut forum = Forum {
+            host,
+            channel,
+            index,
+        };
+        let sync = async {
+            loop {
+                let Err(error) =
+                    self.sync_until_failure(&mut forum, synced_since).await;
+                match error {
+                    // The host's connection is still fine
+                    Error::Imap(_) => self.wait_after(&error).await,
+                    error => return Err(error),
+                }
+            }
+        };
+        tokio::select! {
+            result = sync => result,
+            () = lost.wait() => Err(HostError::Lost.into()),
+        }
+    }
+
+    async fn sync_until_failure(
+        &mut self,
+        forum: &mut Forum,
+        since: Date,
+    ) -> Result<Infallible> {
+        let config = &self.config;
+        let mail = &mut self.mail;
+        let authserv_id = config.authserv_id.as_deref();
+        let mut connection = Connection::open(&config.imap).await?;
+        let mut is_first = true;
+        loop {
+            let started = Instant::now();
+            let folders = connection.folders(&config.folders).await?;
+            // Without it, its emails would seem to be deleted
+            let inbox = folders
+                .iter()
+                .find(|folder| folder.kind == FolderKind::Inbox)
+                .ok_or(ImapError::NoInbox)?;
+            forum.apply_updates(mail);
+            let synced_at = mail
+                .sync(
+                    &mut connection,
+                    &folders,
+                    since,
+                    authserv_id,
+                    &mut forum.index,
+                )
+                .await?;
+            forum.post(mail, &folders, config).await?;
+            forum.delete_missing(mail, synced_at).await?;
+            forum.apply_updates(mail);
+            forum.update_posts(mail, &folders).await?;
+            self.retry_delay = MIN_RETRY_DELAY;
+            if std::mem::take(&mut is_first) {
+                log::info!("{} is in sync", config.address);
+            }
+            // New emails are found in the inbox until all folders are due
+            let next =
+                (started + config.sync_interval).max(Instant::now() + PAUSE);
+            loop {
+                let rest = next.saturating_duration_since(Instant::now());
+                let changed;
+                (connection, changed) = connection.wait(inbox, rest).await?;
+                if !changed || Instant::now() >= next {
+                    break;
+                }
+                tokio::time::sleep(PAUSE).await;
+                forum.apply_updates(mail);
+                mail.sync_folder(
+                    &mut connection,
+                    inbox,
+                    since,
+                    authserv_id,
+                    &forum.index,
+                )
+                .await?;
+                forum.post(mail, &folders, config).await?;
+                forum.apply_updates(mail);
+                forum.update_posts(mail, &folders).await?;
+            }
+        }
+    }
+
+    /// Find the mailbox's forum in its server, or create it.
+    async fn find_forum(
+        &mut self,
+        host: &Host,
+    ) -> Result<(ServerChannel, Date)> {
+        let server_ref = &self.config.server_ref;
+        let server = request!(
+            host,
+            ClientWsRequest::ServersGetWithChannels {
+                server_ref: server_ref.clone(),
+            },
+            ClientWsReply::ServersGetWithChannels(server) => server
+        )?;
+        if server.server.visibility != ServerVisibility::Private {
+            return Err(Error::Setup(format!(
+                "anyone can join server {server_ref} and read the emails. \
+                 Make it private first"
+            )));
+        }
+        let member = request!(
+            host,
+            ClientWsRequest::MembershipsGetByUserAndServer {
+                server_ref: server_ref.clone(),
+                user_ref: host.bot.clone(),
+            },
+            ClientWsReply::MembershipsGetByUserAndServer(member) => member
+        )?;
+        if member.role != ServerRole::Admin {
+            return Err(Error::Setup(format!(
+                "{} has to be an admin of server {server_ref}",
+                host.bot
+            )));
+        }
+        let mut forums = server
+            .channels
+            .into_iter()
+            .filter(ServerChannel::is_forum)
+            .filter_map(|channel| {
+                let metadata = channel.metadata.as_ref()?.get("email")?;
+                let mailbox = Mailbox::deserialize(metadata).ok()?;
+                (mailbox.address == self.config.address)
+                    .then_some((channel, mailbox))
+            })
+            .collect::<Vec<_>>();
+        forums.sort_by_key(|(channel, _)| channel.created_at);
+        if let Some(id) = self.forum_id {
+            forums.retain(|(channel, _)| channel.id == id);
+            if forums.is_empty() {
+                return Err(Error::Setup(
+                    "its forum was deleted. Restart the bot to post \
+                     everything in a new one"
+                        .into(),
+                ));
+            }
+        }
+        let (channel, mailbox) = match forums.into_iter().next() {
+            Some(forum) => forum,
+            None => self.create_forum(host).await?,
+        };
+        if mailbox.bot != host.bot {
+            return Err(Error::Setup(format!(
+                "its forum belongs to {}. Use that account, or delete the \
+                 forum",
+                mailbox.bot
+            )));
+        }
+        self.forum_id = Some(channel.id);
+        Ok((channel, mailbox.synced_since))
+    }
+
+    async fn create_forum(
+        &self,
+        host: &Host,
+    ) -> Result<(ServerChannel, Mailbox)> {
+        let history = time::Duration::days(self.config.history_days.into());
+        let mailbox = Mailbox {
+            address: self.config.address.clone(),
+            bot: host.bot.clone(),
+            synced_since: (OffsetDateTime::now_utc() - history).date(),
+        };
+        let email = ("email".to_string(), json!(mailbox));
+        let new_channel = NewServerChannel {
+            kind: ServerChannelKind::Forum,
+            title: self.config.address.clone(),
+            description: None,
+            metadata: Some(Metadata::from_iter([email])),
+            parent_channel_id: None,
+        };
+        let channel = request!(
+            host,
+            ClientWsRequest::ChannelsCreate {
+                server_ref: self.config.server_ref.clone(),
+                new_channel,
+            },
+            ClientWsReply::ChannelsCreate(channel) => channel
+        )?;
+        log::info!("Created a forum for {}", self.config.address);
+        Ok((channel, mailbox))
+    }
+}

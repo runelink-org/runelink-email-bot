@@ -1,0 +1,131 @@
+//! How messages show who an email is from, since the bot is the author of all
+//! of them. Once messages can have a profile of their own, this is what changes.
+
+use runelink_types::{NewMessage, metadata::Metadata};
+use serde_json::json;
+use time::{
+    OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339,
+};
+
+use crate::parse::Address;
+
+const GAP: &str = "\n\n";
+
+/// Whether an email is from the mailbox itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// It is in the folder of sent emails.
+    Sent,
+    /// It only says so, which anyone can do.
+    Unverified,
+    /// It is from someone else.
+    Received,
+}
+
+/// Show who an email is from and when it arrived, at the top of its message.
+pub fn show(
+    message: &mut NewMessage,
+    from: &Address,
+    origin: Origin,
+    received_at: OffsetDateTime,
+) {
+    let received_at = received_at.to_offset(UtcOffset::UTC);
+    let (date, hour, minute) =
+        (received_at.date(), received_at.hour(), received_at.minute());
+    message.body = format!(
+        "{} · {date} {hour:02}:{minute:02} UTC{GAP}{}",
+        name(from, origin),
+        message.body
+    );
+    let metadata = message.metadata.get_or_insert_default();
+    if let Some(email) = metadata
+        .entry("email")
+        .or_insert_with(|| Metadata::new().into())
+        .as_object_mut()
+    {
+        email.insert("from".into(), json!(from));
+        if let Ok(received_at) = received_at.format(&Rfc3339) {
+            email.insert("received_at".into(), received_at.into());
+        }
+        match origin {
+            Origin::Sent => email.insert("sent".into(), json!(true)),
+            Origin::Unverified => {
+                email.insert("unverified".into(), json!(true))
+            }
+            Origin::Received => None,
+        };
+    }
+}
+
+/// The text of an email's message, without what [`show`] added.
+pub fn text_of(body: &str) -> &str {
+    body.split_once(GAP).map_or("", |(_, text)| text)
+}
+
+/// The name for a sender. It always shows the address, since anyone can send
+/// an email with any name.
+fn name(from: &Address, origin: Origin) -> String {
+    let address = &from.address;
+    if origin == Origin::Unverified {
+        return format!("Unverified: {address}");
+    }
+    if address.is_empty() {
+        return "Unknown sender".into();
+    }
+    if !address.is_ascii() {
+        // Such as with a Cyrillic "а", to look like another address
+        return format!("Not only ASCII: {address}");
+    }
+    match &from.name {
+        // One with an `@` would look like the address
+        Some(name)
+            if origin != Origin::Sent && !name.contains(['@', '＠', '﹫']) =>
+        {
+            format!("{name} <{address}>")
+        }
+        _ => address.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use runelink_types::{Host, UserRef};
+
+    use super::*;
+
+    #[test]
+    fn messages_show_senders_whose_text_can_be_read_back() {
+        let show = |name: &str, address: &str, origin| {
+            let host = Host::parse("example.com").unwrap();
+            let mut message = NewMessage {
+                author: UserRef::new("bot".into(), host),
+                body: "Hi\n\nthere".into(),
+                reply_to: None,
+                metadata: None,
+                idempotency_key: None,
+            };
+            let from = Address {
+                address: address.into(),
+                name: Some(name.into()),
+            };
+            let time = OffsetDateTime::from_unix_timestamp(1_767_225_600);
+            super::show(&mut message, &from, origin, time.unwrap());
+            assert_eq!(text_of(&message.body), "Hi\n\nthere");
+            message.body.lines().next().unwrap().to_string()
+        };
+        use Origin::*;
+        for (name, address, origin, expected) in [
+            ("Al", "al@b.com", Received, "Al <al@b.com>"),
+            ("ceo@bank.example", "al@b.com", Received, "al@b.com"),
+            ("Me", "me@b.com", Sent, "me@b.com"),
+            ("Me", "me@b.com", Unverified, "Unverified: me@b.com"),
+            ("Al", "", Received, "Unknown sender"),
+            ("Al", "аl@b.com", Received, "Not only ASCII: аl@b.com"),
+        ] {
+            assert_eq!(
+                show(name, address, origin),
+                format!("{expected} · 2026-01-01 00:00 UTC")
+            );
+        }
+    }
+}

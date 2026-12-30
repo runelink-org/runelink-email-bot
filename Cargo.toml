@@ -1,0 +1,32 @@
+[package]
+name = "runelink-email-bot"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+runelink-client = { git = "https://github.com/runelink-org/runelink", rev = "a64f550d4896df2c7804fca69d7dae0fee8d17a1" }
+runelink-types = { git = "https://github.com/runelink-org/runelink", rev = "a64f550d4896df2c7804fca69d7dae0fee8d17a1" }
+async-imap = { version = "0.12.0", default-features = false, features = ["runtime-tokio"] }
+base64 = "0.23.1"
+env_logger = "0.11.11"
+futures-util = "0.3.34"
+html5ever = "0.40.1"
+log = "0.4.34"
+mail-parser = { version = "1.0.6", features = ["full_encoding"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.1"
+thiserror = "2.0.21"
+time = { version = "0.3.55", features = ["serde", "formatting", "parsing", "macros"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time"] }
+tokio-rustls = "0.26.6"
+toml = "1.1.8"
+uuid = "1.29.0"
+webpki-roots = "1.0.12"
+
+# Line tables keep file and line numbers in backtraces, and rebuild much faster
+# than full debug info.
+[profile.dev]
+debug = "line-tables-only"
