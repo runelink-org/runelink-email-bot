@@ -2,7 +2,7 @@
 //! building a page from them, since a crafted email could make that take very
 //! long, or more memory than there is.
 
-use std::{cell::RefCell, time::Instant};
+use std::{cell::RefCell, ops::Range, time::Instant};
 
 use html5ever::{
     Attribute, LocalName,
@@ -22,13 +22,18 @@ const MAX_LINK_CHARS: usize = 40;
 /// More text than this is cut off anyway.
 pub const MAX_TEXT_BYTES: usize = 256 * 1024;
 
-/// Read HTML until a deadline or a lot of text, returning its text and whether
-/// that is all. `shorten_links` only shows the host that long links lead to.
-pub fn to_text(
-    html: &str,
-    deadline: Instant,
-    shorten_links: bool,
-) -> (String, bool) {
+#[derive(Default)]
+pub struct Text {
+    pub text: String,
+    /// The text of each link along with where it leads, in order.
+    pub links: Vec<Range<usize>>,
+    /// Whether nothing is missing.
+    pub is_all: bool,
+}
+
+/// Read HTML until a deadline or a lot of text. `shorten_links` only shows the
+/// host that long links lead to.
+pub fn to_text(html: &str, deadline: Instant, shorten_links: bool) -> Text {
     let writer = Writer {
         shorten_links,
         ..Default::default()
@@ -51,8 +56,12 @@ pub fn to_text(
     tokenizer.end();
     let mut writer = tokenizer.sink.0.into_inner();
     writer.end_link();
-    // What never ends may hide more than it should
-    (writer.text, rest.is_empty() && writer.hidden.is_empty())
+    Text {
+        // What never ends may hide more than it should
+        is_all: rest.is_empty() && writer.hidden.is_empty(),
+        text: writer.text,
+        links: writer.links,
+    }
 }
 
 struct Sink(RefCell<Writer>);
@@ -74,6 +83,7 @@ struct Writer {
     hidden: Vec<LocalName>,
     /// The target of the open link, and where its text starts.
     link: Option<(String, usize)>,
+    links: Vec<Range<usize>>,
     shorten_links: bool,
 }
 
@@ -277,6 +287,7 @@ impl Writer {
         } else if !is_said {
             self.text.push_str(&format!(" ({target})"));
         }
+        self.links.push(start..self.text.len());
     }
 }
 
@@ -368,7 +379,7 @@ mod tests {
     const MAX_TIME: Duration = Duration::from_secs(2);
 
     fn text_of(html: &str) -> String {
-        to_text(html, Instant::now() + MAX_TIME, false).0
+        to_text(html, Instant::now() + MAX_TIME, false).text
     }
 
     #[test]
@@ -422,14 +433,11 @@ mod tests {
             ("<p style='display:block'>a", "a"),
         ] {
             let deadline = Instant::now() + MAX_TIME;
-            assert_eq!(
-                to_text(html, deadline, false),
-                (text.into(), true),
-                "{html}"
-            );
+            let found = to_text(html, deadline, false);
+            assert_eq!((&*found.text, found.is_all), (text, true), "{html}");
         }
         let deadline = Instant::now() + MAX_TIME;
-        assert!(!to_text("a<div hidden>b", deadline, false).1);
+        assert!(!to_text("a<div hidden>b", deadline, false).is_all);
     }
 
     #[test]
@@ -484,12 +492,12 @@ mod tests {
         ] {
             let html = format!("<a href='{link}{path}'>a</a>");
             let deadline = Instant::now() + MAX_TIME;
-            let (text, _) = to_text(&html, deadline, true);
+            let text = to_text(&html, deadline, true).text;
             assert_eq!(text, format!("a ({short})"), "{link}");
         }
         let html = "<a href='https://a.b/c'>a</a>";
         let deadline = Instant::now() + MAX_TIME;
-        assert_eq!(to_text(html, deadline, true).0, "a (https://a.b/c)");
+        assert_eq!(to_text(html, deadline, true).text, "a (https://a.b/c)");
     }
 
     #[test]

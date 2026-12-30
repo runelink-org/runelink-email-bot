@@ -1,7 +1,10 @@
 //! Turns raw emails into what gets posted. Emails are untrusted input that may
 //! be malformed on purpose, so nothing here may fail or panic.
 
-use std::time::{Duration, Instant};
+use std::{
+    ops::Range,
+    time::{Duration, Instant},
+};
 
 use mail_parser::{MessageParser, PartKind};
 use runelink_types::metadata::Metadata;
@@ -9,7 +12,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::{host::MAX_MESSAGE_CHARS, html, markdown, sender};
+use crate::{
+    host::MAX_MESSAGE_CHARS,
+    html::{self, Text},
+    markdown, sender,
+};
 
 /// Follows a text that isn't complete. Senders can't write it like this, since
 /// what they write is escaped.
@@ -285,23 +292,52 @@ pub fn parse(raw: &[u8], is_cut_off: bool, authserv_id: Option<&str>) -> Email {
 /// The text of an email, and whether some of it was left out, such as if `is_cut_off`
 /// says that it goes on after what was read.
 fn body(message: &mail_parser::Message, is_cut_off: bool) -> (String, bool) {
-    let (mut text, mut is_all) = text(message, false);
-    if !is_all || text.chars().count() > MAX_BODY_CHARS {
+    let is_too_long =
+        |text: &str| to_markdown(text).chars().count() > MAX_BODY_CHARS;
+    let mut found = text(message, false);
+    if !found.is_all || is_too_long(&found.text) {
         // Links may leave no room for the text
-        (text, is_all) = self::text(message, true);
+        found = text(message, true);
     }
-    fit(text, MAX_BODY_CHARS, is_all && !is_cut_off)
+    let Text {
+        text,
+        links,
+        is_all,
+    } = found;
+    let mut end = text.len();
+    if is_too_long(&text) {
+        let ends = text.char_indices().map(|(at, _)| at).collect::<Vec<_>>();
+        let fitting = ends.partition_point(|end| !is_too_long(&text[..*end]));
+        end = ends[..fitting].last().copied().unwrap_or(0);
+    } else if is_all && !is_cut_off {
+        return (to_markdown(&text), false);
+    }
+    end = end_before_link(&text, &links, end);
+    let text = to_markdown(&text[..end]) + MISSING_TEXT;
+    (text.trim_start().into(), true)
 }
 
-/// Cut off a text that is too long, and say in it if some is missing, returning
-/// whether that is so.
-fn fit(text: String, max_chars: usize, is_all: bool) -> (String, bool) {
-    let cut = cut_off(&text, max_chars);
-    if is_all && cut.is_none() {
-        return (text, false);
+/// Where a text that goes on after `end` can end, without a part of a link, or
+/// its text without where it leads.
+fn end_before_link(
+    text: &str,
+    links: &[Range<usize>],
+    mut end: usize,
+) -> usize {
+    for link in links.iter().rev() {
+        if link.start >= end {
+            continue;
+        }
+        let before_word = without_last_link(&text[..end]).len();
+        if link.end == end {
+            return end;
+        }
+        if link.end <= before_word {
+            break;
+        }
+        end = link.start;
     }
-    let text = cut.unwrap_or_else(|| without_last_link(&text).into());
-    ((text + MISSING_TEXT).trim_start().into(), true)
+    without_last_link(&text[..end]).len()
 }
 
 /// Leave out a link at the end of a text that goes on, since a part of it can
@@ -315,42 +351,53 @@ fn without_last_link(text: &str) -> &str {
     }
 }
 
-/// The text of an email as Markdown, and whether that is all of it.
-fn text(message: &mail_parser::Message, shorten_links: bool) -> (String, bool) {
+fn to_markdown(text: &str) -> String {
+    markdown::escape(&clean_text(text))
+}
+
+/// The text of an email, before [`to_markdown`].
+fn text(message: &mail_parser::Message, shorten_links: bool) -> Text {
     let deadline = Instant::now() + MAX_HTML_TIME;
-    let mut is_cut_off = false;
-    let mut render = |parts: Vec<mail_parser::MessagePart>| {
-        let mut text = String::new();
+    let mut is_all = true;
+    let mut join = |parts: Vec<mail_parser::MessagePart>| {
+        let mut all = Text::default();
         for part in parts {
-            if text.len() >= html::MAX_TEXT_BYTES {
-                is_cut_off = true;
+            if all.text.len() >= html::MAX_TEXT_BYTES {
+                is_all = false;
                 break;
             }
-            let part_text = match part.kind() {
-                PartKind::Text => part.text().map(|text| text.into_owned()),
-                PartKind::Html => part.html_utf8().map(|html| {
-                    let (text, is_all) =
-                        html::to_text(&html, deadline, shorten_links);
-                    is_cut_off |= !is_all;
-                    text
+            let found = match part.kind() {
+                PartKind::Text => part.text().map(|text| Text {
+                    text: text.into_owned(),
+                    links: Vec::new(),
+                    is_all: true,
                 }),
+                PartKind::Html => part
+                    .html_utf8()
+                    .map(|html| html::to_text(&html, deadline, shorten_links)),
                 _ => None,
             };
-            if let Some(part_text) = part_text {
-                if !text.is_empty() {
-                    text.push_str("\n\n");
+            if let Some(found) = found {
+                if !all.text.is_empty() {
+                    all.text.push_str("\n\n");
                 }
-                text.push_str(&part_text);
+                let start = all.text.len();
+                all.text.push_str(&found.text);
+                let links = found.links.into_iter();
+                all.links.extend(
+                    links.map(|link| start + link.start..start + link.end),
+                );
+                is_all &= found.is_all;
             }
         }
-        markdown::escape(&clean_text(&text))
+        all
     };
     // Some senders leave the plain text empty
-    let mut text = render(message.text_body().collect());
-    if text.is_empty() {
-        text = render(message.html_body().collect());
+    let mut found = join(message.text_body().collect());
+    if clean_text(&found.text).is_empty() {
+        found = join(message.html_body().collect());
     }
-    (text, !is_cut_off)
+    Text { is_all, ..found }
 }
 
 /// The start of a text that is longer than `max_chars`, which it fits in.
@@ -766,7 +813,9 @@ mod tests {
             ));
             assert_eq!(email.metadata["truncated"], true);
             let text = email.body.strip_suffix(MISSING_TEXT).unwrap();
-            assert_eq!(text.chars().count(), MAX_BODY_CHARS);
+            // What is escaped takes two
+            let count = text.chars().count();
+            assert!((MAX_BODY_CHARS - 1..=MAX_BODY_CHARS).contains(&count));
             assert!(email.from.address.ends_with("@b.c"));
             let mut message = NewMessage {
                 author: UserRef::new("b".into(), Host::parse("b.c").unwrap()),
@@ -805,9 +854,25 @@ mod tests {
         assert_eq!(clean_line("a https://a.b.example", 15), "a …");
         assert_eq!(clean_line("www.a.b.example", 10), "…");
         assert_eq!(clean_line("a.b c.d efg", 9), "a.b c.d …");
-        let text = "a www.bank.example";
-        assert_eq!(fit(text.into(), 99, false).0, format!("a {MISSING_TEXT}"));
-        assert_eq!(fit(text.into(), 99, true).0, text);
+        let raw = b"From: a@b.c\r\n\r\na www.bank.example";
+        assert_eq!(parse(raw, false, None).body, "a www.bank.example");
+        assert_eq!(parse(raw, true, None).body, format!("a{MISSING_TEXT}"));
+        // Nor does the text of one stay without where it leads
+        let link = "https://bank.example log in (https://evil.example/)";
+        for (count, before) in (0..80).flat_map(|it| [(it, ""), (it, "x.y")]) {
+            let start = "a".repeat(MAX_BODY_CHARS - count);
+            let body = parse_text(&format!(
+                "From: a@b.c\nContent-Type: text/html\n\n{start} \
+                 <a href='//a.b'>c</a>{before}<a href='https://evil.example/'>\
+                 https://bank.example log in</a>{}",
+                "b".repeat(99)
+            ))
+            .body;
+            let body = body.strip_suffix(MISSING_TEXT).unwrap();
+            assert_eq!(body.contains("bank"), body.contains(link), "{body}");
+            assert_eq!(body.contains('c'), body.contains("c (//a.b)"));
+            assert_eq!(body.contains("evil"), body.contains(link));
+        }
     }
 
     #[test]
