@@ -86,7 +86,7 @@ impl Syncer {
     async fn wait_after(&mut self, error: &Error) {
         let delay = match error {
             Error::Setup(_)
-            | Error::Host(HostError::SignIn(_))
+            | Error::Host(HostError::SignIn(_) | HostError::Public)
             | Error::Imap(ImapError::Login(_)) => REFUSED_RETRY_DELAY,
             _ => self.retry_delay,
         };
@@ -154,7 +154,7 @@ impl Syncer {
                 .iter()
                 .find(|folder| folder.kind == FolderKind::Inbox)
                 .ok_or(ImapError::NoInbox)?;
-            forum.apply_updates(mail);
+            forum.apply_updates(mail)?;
             let synced_at = mail
                 .sync(
                     &mut connection,
@@ -166,7 +166,7 @@ impl Syncer {
                 .await?;
             forum.post(mail, &folders, config).await?;
             forum.delete_missing(mail, synced_at).await?;
-            forum.apply_updates(mail);
+            forum.apply_updates(mail)?;
             forum.update_posts(mail, &folders).await?;
             self.retry_delay = MIN_RETRY_DELAY;
             if std::mem::take(&mut is_first) {
@@ -183,7 +183,7 @@ impl Syncer {
                     break;
                 }
                 tokio::time::sleep(PAUSE).await;
-                forum.apply_updates(mail);
+                forum.apply_updates(mail)?;
                 mail.sync_folder(
                     &mut connection,
                     inbox,
@@ -193,7 +193,7 @@ impl Syncer {
                 )
                 .await?;
                 forum.post(mail, &folders, config).await?;
-                forum.apply_updates(mail);
+                forum.apply_updates(mail)?;
                 forum.update_posts(mail, &folders).await?;
             }
         }
@@ -213,10 +213,7 @@ impl Syncer {
             ClientWsReply::ServersGetWithChannels(server) => server
         )?;
         if server.server.visibility != ServerVisibility::Private {
-            return Err(Error::Setup(format!(
-                "anyone can join server {server_ref} and read the emails. \
-                 Make it private first"
-            )));
+            return Err(HostError::Public.into());
         }
         let member = request!(
             host,

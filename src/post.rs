@@ -7,10 +7,11 @@ use std::{
 
 use runelink_client::ws::HostErrorKind;
 use runelink_types::{
-    ClientWsReply, ClientWsRequest, Message, MessageIdempotencyKey, MessageRef,
-    MessageUpdate, NewMessage, NewServerThread, ServerChannel,
-    ServerChannelRef, ServerThread, ServerThreadId, ServerThreadRef,
-    ServerThreadUpdate, metadata::Metadata,
+    ClientWsReply, ClientWsRequest, ClientWsUpdate, Message,
+    MessageIdempotencyKey, MessageRef, MessageUpdate, NewMessage,
+    NewServerThread, ServerChannel, ServerChannelRef, ServerThread,
+    ServerThreadId, ServerThreadRef, ServerThreadUpdate, ServerVisibility,
+    metadata::Metadata,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -33,6 +34,10 @@ const MISSING_FOR: Duration = Duration::from_secs(30);
 /// How long to wait for the copy among the sent emails of one that the mailbox
 /// got from its own address.
 const SENT_DELAY: time::Duration = time::Duration::minutes(3);
+
+/// How many emails to post before looking again whether only members can read
+/// them.
+const BATCH: usize = 20;
 
 /// If at least this many emails are all gone at once, something else is more
 /// likely than that all of them were deleted.
@@ -61,14 +66,21 @@ impl Forum {
     /// Follow what others did in the forum since the last time. The mailbox
     /// decides which emails there are, so those that lost their message are
     /// posted again.
-    pub fn apply_updates(&mut self, mail: &mut Mail) {
+    pub fn apply_updates(&mut self, mail: &mut Mail) -> HostResult<()> {
         let mut lost_emails = false;
         while let Some(update) = self.host.next_update() {
+            if let ClientWsUpdate::ServerUpserted(server) = &update
+                && server.id == self.channel.server_id
+                && server.visibility != ServerVisibility::Private
+            {
+                return Err(HostError::Public);
+            }
             lost_emails |= self.index.apply(update);
         }
         if lost_emails {
             mail.forget_unposted(&self.index);
         }
+        Ok(())
     }
 
     /// Post new emails, oldest first.
@@ -110,7 +122,10 @@ impl Forum {
             .collect::<Vec<_>>();
         emails.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
         let mut count = 0;
-        for (_, id, origin) in emails {
+        for (at, (_, id, origin)) in emails.into_iter().enumerate() {
+            if at % BATCH == 0 {
+                self.host.check_private(&config.server_ref).await?;
+            }
             let Some(pending) = mail.pending.get_mut(&id) else {
                 continue;
             };

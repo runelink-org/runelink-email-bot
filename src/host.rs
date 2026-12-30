@@ -8,7 +8,7 @@ use runelink_client::ws::{
 };
 use runelink_types::{
     AuthTokenAccessRequest, ClientWsConnectionState, ClientWsReply,
-    ClientWsRequest, ClientWsUpdate, UserRef,
+    ClientWsRequest, ClientWsUpdate, ServerRef, ServerVisibility, UserRef,
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -20,6 +20,17 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 /// The most characters (`char`s) that hosts take in a title and a message.
 pub const MAX_TITLE_CHARS: usize = 200;
 pub const MAX_MESSAGE_CHARS: usize = 10_000;
+
+/// Send a request, and take the value out of the reply it expects.
+macro_rules! request {
+    ($host:expr, $request:expr, $reply:pat => $value:expr) => {
+        match $host.request($request).await {
+            Ok($reply) => Ok($value),
+            Ok(_) => Err($crate::host::HostError::Unexpected),
+            Err(error) => Err(error),
+        }
+    };
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum HostError {
@@ -35,6 +46,11 @@ pub enum HostError {
     Lost,
     #[error("the host sent another reply than expected")]
     Unexpected,
+    #[error(
+        "anyone can join the server and read the emails, including earlier \
+         ones. Make it private first"
+    )]
+    Public,
     /// It only affects this email.
     #[error("the email seems to have a message, but not in a known post")]
     Misplaced,
@@ -120,6 +136,24 @@ impl Host {
         limited(self.connection.request_with(request, options)).await
     }
 
+    /// Fail unless a server is private.
+    pub async fn check_private(
+        &self,
+        server_ref: &ServerRef,
+    ) -> HostResult<()> {
+        let server = request!(
+            self,
+            ClientWsRequest::ServersGetById {
+                server_ref: server_ref.clone(),
+            },
+            ClientWsReply::ServersGetById(server) => server
+        )?;
+        match server.visibility {
+            ServerVisibility::Private => Ok(()),
+            _ => Err(HostError::Public),
+        }
+    }
+
     /// The next update that already arrived.
     pub fn next_update(&mut self) -> Option<ClientWsUpdate> {
         self.updates.try_recv().ok()
@@ -141,14 +175,4 @@ async fn limited<T>(
         .map_err(Into::into)
 }
 
-/// Send a request, and take the value out of the reply it expects.
-macro_rules! request {
-    ($host:expr, $request:expr, $reply:pat => $value:expr) => {
-        match $host.request($request).await {
-            Ok($reply) => Ok($value),
-            Ok(_) => Err($crate::host::HostError::Unexpected),
-            Err(error) => Err(error),
-        }
-    };
-}
 pub(crate) use request;

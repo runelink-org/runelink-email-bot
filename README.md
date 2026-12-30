@@ -7,7 +7,7 @@ A bot that posts the emails of your mailboxes in forums of a private [Runelink](
 ## Set it up
 
 1. Create a Runelink account for the bot, and an API token for it with `rune account token create`.
-2. Create a private server, invite the bot's account, and make it an admin. The bot refuses public servers. Invite others only after the first import, since each new post is sent to every member.
+2. Create a private server, invite the bot's account, and make it an admin. The bot refuses public servers, and stops posting if it becomes public. Everything it posted before can then be read by anyone who joins, and it doesn't delete that. Invite others only after the first import, since each new post is sent to every member.
 3. Copy `config.example.toml` to `config.toml` and edit it.
 4. Put the token and the password of each mailbox in files that only the bot's user can read (`chmod 600`), or in environment variables. They are never in the config, the logs, or Runelink.
 5. Run `make build`, then `target/debug/runelink-email-bot config.toml`. Let something such as systemd start it again if it stops. Stopping it at any time is safe.
