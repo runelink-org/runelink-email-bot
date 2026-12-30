@@ -188,6 +188,8 @@ impl Syncer {
         let config = &self.config;
         let mail = &mut self.mail;
         let authserv_id = config.authserv_id.as_deref();
+        // Emails can't be missed while nobody looks
+        mail.synced_at = None;
         let mut connection =
             Connection::open(&config.imap, self.may_idle).await?;
         let mut is_first = true;
@@ -200,17 +202,16 @@ impl Syncer {
                 .find(|folder| folder.kind == FolderKind::Inbox)
                 .ok_or(ImapError::NoInbox)?;
             forum.apply_updates(mail)?;
-            let synced_at = mail
-                .sync(
-                    &mut connection,
-                    &folders,
-                    since,
-                    authserv_id,
-                    &forum.index,
-                )
-                .await?;
+            mail.sync(
+                &mut connection,
+                &folders,
+                since,
+                authserv_id,
+                &forum.index,
+            )
+            .await?;
             forum.post(mail, &folders, config).await?;
-            forum.delete_missing(mail, synced_at).await?;
+            forum.delete_missing(mail).await?;
             forum.restore_quotes(mail).await?;
             forum.apply_updates(mail)?;
             forum.update_posts(mail, &folders).await?;

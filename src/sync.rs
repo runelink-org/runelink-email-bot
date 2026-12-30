@@ -24,8 +24,8 @@ const BATCH: usize = 200;
 
 /// How long to leave out an email that couldn't be read twice.
 const LEFT_OUT_FOR: Duration = Duration::from_secs(60 * 60);
-/// How long something that can't be read counts as a place where emails may
-/// have been moved to.
+/// How long posts stay open, and others wait, since something that can't be read
+/// may have emails of theirs.
 const MAY_HAVE_EMAILS_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// How often to do something for an email or post right away. After that, it has
@@ -81,10 +81,6 @@ impl Repeats {
         self.count += 1;
         self.last = Some(Instant::now());
     }
-
-    pub fn was_after(&self, time: Instant) -> bool {
-        self.last.is_some_and(|last| last > time)
-    }
 }
 
 /// An email that has no message yet.
@@ -120,9 +116,11 @@ pub struct Mail {
     /// may keep undoing it.
     pub updated: HashMap<ServerThreadId, (PostState, Repeats)>,
     unreadable: HashMap<Place, Unreadable>,
-    /// Since when posted emails are in no folder. This starts again with the
-    /// bot, so they may be kept for longer.
-    pub missing: HashMap<EmailId, Instant>,
+    /// How long posted emails are in no folder already. Only the time between
+    /// syncs counts, and it starts again with the bot.
+    pub missing: HashMap<EmailId, Duration>,
+    /// When the last sync started, unless something failed since.
+    pub synced_at: Option<Instant>,
     /// Whether someone said that a loss of many emails is right.
     pub is_loss_confirmed: bool,
     /// Whether to read emails one by one, to find one that can't be read.
@@ -138,8 +136,7 @@ impl Mail {
     }
 
     /// Find what changed in all folders since the last time, with new emails
-    /// in `pending`, returning when it started. If this fails, nothing is
-    /// taken for deleted.
+    /// in `pending`. If this fails, nothing is taken for deleted.
     pub async fn sync(
         &mut self,
         connection: &mut Connection,
@@ -147,7 +144,7 @@ impl Mail {
         since: Date,
         authserv_id: Option<&str>,
         index: &Index,
-    ) -> ImapResult<Instant> {
+    ) -> ImapResult<()> {
         let started_at = Instant::now();
         let is_listed =
             |name: &str| folders.iter().any(|folder| folder.name == name);
@@ -166,8 +163,10 @@ impl Mail {
             .collect::<HashSet<_>>();
         self.pending.retain(|id, _| found.contains(&**id));
         let missing = index.emails.keys().filter(|id| !found.contains(&***id));
-        self.missing = still_missing(&self.missing, missing, started_at);
-        Ok(started_at)
+        let before = self.synced_at.replace(started_at);
+        let passed = before.map_or(Duration::ZERO, |it| started_at - it);
+        self.missing = still_missing(&self.missing, missing, passed);
+        Ok(())
     }
 
     /// Find what changed in a folder.
@@ -375,8 +374,13 @@ impl Mail {
             });
     }
 
-    /// Whether some emails may not be known since they, or a folder, can't be
-    /// read. Such as one that seems to be deleted, but was moved there.
+    /// Whether a folder or an email can't be read. It may have emails that seem
+    /// to be deleted.
+    pub fn has_unreadable(&self) -> bool {
+        !self.unreadable.is_empty()
+    }
+
+    /// The same, but not for longer than what can wait for it.
     pub fn may_miss_emails(&self) -> bool {
         self.unreadable
             .values()
@@ -384,14 +388,18 @@ impl Mail {
     }
 }
 
-/// Since when emails are missing, given those that were before and are now.
+/// How long emails are missing, given those that were at the last sync, those
+/// that are now, and how much time passed.
 fn still_missing<'a>(
-    before: &HashMap<EmailId, Instant>,
+    before: &HashMap<EmailId, Duration>,
     now: impl Iterator<Item = &'a EmailId>,
-    synced_at: Instant,
-) -> HashMap<EmailId, Instant> {
-    now.map(|id| (id.clone(), *before.get(id).unwrap_or(&synced_at)))
-        .collect()
+    passed: Duration,
+) -> HashMap<EmailId, Duration> {
+    now.map(|id| {
+        let time = before.get(id).map_or(Duration::ZERO, |it| *it + passed);
+        (id.clone(), time)
+    })
+    .collect()
 }
 
 fn place(folder: &Folder, uid_validity: u32, uid: u32) -> Place {
@@ -416,20 +424,21 @@ mod tests {
 
     #[test]
     fn missing_emails_that_come_back_start_again() {
-        let start = Instant::now();
-        let later = |hours: u64| start + Duration::from_secs(hours * 60 * 60);
         let mut missing = HashMap::new();
-        for (hour, gone, since) in [
+        for (passed, gone, times) in [
             (0, vec!["a", "b"], vec![("a", 0), ("b", 0)]),
-            (1, vec!["a", "b", "c"], vec![("a", 0), ("b", 0), ("c", 1)]),
-            (2, vec!["a"], vec![("a", 0)]),
-            (3, vec!["a", "b"], vec![("a", 0), ("b", 3)]),
+            (1, vec!["a", "b", "c"], vec![("a", 1), ("b", 1), ("c", 0)]),
+            (2, vec!["a"], vec![("a", 3)]),
+            // The first sync after a failure
+            (0, vec!["a", "b"], vec![("a", 3), ("b", 0)]),
         ] {
             let gone = gone.iter().map(|id| id.to_string()).collect::<Vec<_>>();
-            missing = still_missing(&missing, gone.iter(), later(hour));
-            let since =
-                since.iter().map(|(id, at)| (id.to_string(), later(*at)));
-            assert_eq!(missing, since.collect::<HashMap<_, _>>());
+            let passed = Duration::from_secs(passed);
+            missing = still_missing(&missing, gone.iter(), passed);
+            let times = times
+                .iter()
+                .map(|(id, time)| (id.to_string(), Duration::from_secs(*time)));
+            assert_eq!(missing, times.collect::<HashMap<_, _>>());
         }
     }
 

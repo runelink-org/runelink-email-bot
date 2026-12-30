@@ -2,7 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use runelink_client::ws::HostErrorKind;
@@ -362,34 +362,36 @@ impl Forum {
     /// Delete the messages of emails that were deleted, and the posts that
     /// nothing is left of. Only right after all folders were synced, since an
     /// email may have moved.
-    pub async fn delete_missing(
-        &mut self,
-        mail: &mut Mail,
-        synced_at: Instant,
-    ) -> HostResult<()> {
-        let Some(first) = mail.missing.values().min().copied() else {
-            let is_confirmed = std::mem::take(&mut mail.is_loss_confirmed);
-            if is_confirmed || self.mailbox.deletions_held {
+    pub async fn delete_missing(&mut self, mail: &mut Mail) -> HostResult<()> {
+        if mail.missing.is_empty() {
+            if mail.is_loss_confirmed || self.mailbox.deletions_held {
                 log::info!(
-                    "No emails are missing from {} any more",
+                    "No emails are missing from {}",
                     self.mailbox.address
                 );
             }
+            mail.is_loss_confirmed = false;
             return self.hold_deletions(false).await;
-        };
-        // New ones don't make a loss less suspicious
-        let is_new = |id: &EmailId| {
-            mail.posted
-                .get(id)
-                .is_some_and(|posted| posted.was_after(first))
-        };
-        let known = self.index.emails.keys().filter(|id| !is_new(id)).count();
+        }
         // Others may only be moving to a folder that was already checked
-        let is_lost = |since: Instant| since < synced_at;
-        let lost = mail.missing.values().filter(|since| is_lost(**since));
-        let lost = lost.count();
+        let lost = mail.missing.values().filter(|time| !time.is_zero()).count();
+        if lost == 0 {
+            return Ok(());
+        }
+        let has_unreadable = mail.has_unreadable();
+        // Only for those that are missing now
+        let is_confirmed = std::mem::take(&mut mail.is_loss_confirmed);
+        if is_confirmed && has_unreadable {
+            log::error!(
+                "--delete-missing did nothing, since something in {} can't be \
+                 read",
+                self.mailbox.address
+            );
+        }
+        let is_confirmed = is_confirmed && !has_unreadable;
+        let known = self.index.emails.len();
         let is_held = self.mailbox.deletions_held;
-        if must_hold(is_held, lost, known) && !mail.is_loss_confirmed {
+        if !is_confirmed && must_hold(is_held, lost, known) {
             if !is_held {
                 log::error!(
                     "{lost} of {known} emails are no longer in {}. {}",
@@ -399,11 +401,9 @@ impl Forum {
             }
             return self.hold_deletions(true).await;
         }
-        let is_confirmed = mail.is_loss_confirmed && !mail.may_miss_emails();
         let mut missing = HashMap::<ServerThreadId, Vec<MessageRef>>::new();
-        for (id, since) in &mail.missing {
-            if (is_confirmed && is_lost(*since)
-                || synced_at.saturating_duration_since(*since) >= MISSING_FOR)
+        for (id, time) in &mail.missing {
+            if is_due(*time, is_confirmed, has_unreadable)
                 && let Some(email) = self.index.emails.get(id)
             {
                 missing
@@ -417,9 +417,10 @@ impl Forum {
         }
         let count = missing.values().map(Vec::len).sum::<usize>();
         log::info!(
-            "Emails deleted since they are gone from {}: {count}",
+            "Deleting {count} emails that are gone from {}",
             self.mailbox.address
         );
+        self.hold_deletions(false).await?;
         for (thread_id, message_refs) in missing {
             match self.delete_from_post(thread_id, message_refs).await {
                 Err(error) if error.is_isolated() => {
@@ -428,11 +429,15 @@ impl Forum {
                 result => result?,
             }
         }
+        if is_confirmed {
+            log::info!("--delete-missing is done");
+        }
         Ok(())
     }
 
     /// Remember whether too many emails are missing to delete any. The forum's
-    /// metadata has it, so that it outlasts the bot.
+    /// metadata has it, so that it outlasts the bot, and its description says
+    /// so unless it has another one.
     async fn hold_deletions(&mut self, is_held: bool) -> HostResult<()> {
         let before =
             std::mem::replace(&mut self.mailbox.deletions_held, is_held);
@@ -448,6 +453,12 @@ impl Forum {
         )?;
         let mut metadata = channel.metadata.unwrap_or_default();
         metadata.insert("email".into(), json!(self.mailbox));
+        let notice = self.mailbox.hold_notice();
+        let description = match channel.description {
+            None if is_held => Some(Some(notice)),
+            Some(it) if !is_held && it == notice => Some(None),
+            _ => None,
+        };
         request!(
             self.host,
             ClientWsRequest::ChannelsUpdate {
@@ -455,7 +466,7 @@ impl Forum {
                 channel_update: ServerChannelUpdate {
                     expected_updated_at: channel.updated_at,
                     title: None,
-                    description: None,
+                    description,
                     metadata: Some(Some(metadata)),
                 },
             },
@@ -736,6 +747,17 @@ fn must_hold(is_held: bool, lost: usize, known: usize) -> bool {
     is_held || lost >= SUSPICIOUS_LOSS && lost * SUSPICIOUS_SHARE > known
 }
 
+/// Whether to delete the message of an email, given how long it is missing. Not
+/// while something can't be read, since the email may be there.
+fn is_due(
+    missing_for: Duration,
+    is_confirmed: bool,
+    has_unreadable: bool,
+) -> bool {
+    let is_lost = is_confirmed && !missing_for.is_zero();
+    !has_unreadable && (is_lost || missing_for >= MISSING_FOR)
+}
+
 /// The metadata has the whole subject, which replies are compared with.
 fn title(subject: Option<&str>) -> String {
     parse::clean_line(subject.unwrap_or("(no subject)"), MAX_TITLE_CHARS)
@@ -771,6 +793,19 @@ mod tests {
         }
         // Most of a loss came back
         assert!(must_hold(true, 14, 70));
+    }
+
+    #[test]
+    fn missing_emails_are_deleted_after_a_day() {
+        let short = Duration::from_secs(1);
+        assert!(is_due(MISSING_FOR, false, false));
+        assert!(!is_due(MISSING_FOR - short, false, false));
+        assert!(is_due(short, true, false));
+        // They may only be moving
+        assert!(!is_due(Duration::ZERO, true, false));
+        for is_confirmed in [false, true] {
+            assert!(!is_due(MISSING_FOR * 2, is_confirmed, true));
+        }
     }
 
     #[test]
