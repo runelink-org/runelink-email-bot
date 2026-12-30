@@ -30,11 +30,18 @@ async fn main() -> ExitCode {
     .init();
     // Libraries log passwords and emails at the trace level
     log::set_max_level(log::max_level().min(log::LevelFilter::Debug));
-    let mut args = std::env::args_os().skip(1).collect::<Vec<_>>();
-    let count = args.len();
-    args.retain(|arg| arg != "--delete-missing");
-    let is_loss_confirmed = args.len() < count;
-    let path = args.pop().map_or("config.toml".into(), PathBuf::from);
+    let mut path = PathBuf::from("config.toml");
+    // The mailbox whose missing emails are meant to be gone
+    let mut confirmed = None;
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--delete-missing" {
+            let address = args.next().unwrap_or_default();
+            confirmed = Some(address.to_string_lossy().to_ascii_lowercase());
+        } else {
+            path = arg.into();
+        }
+    }
     let config = match config::read(&path) {
         Ok(config) => config,
         Err(error) => {
@@ -42,8 +49,19 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Some(address) = &confirmed
+        && !config.mailboxes.iter().any(|it| it.address == *address)
+    {
+        log::error!(
+            "--delete-missing has to be followed by the address of a mailbox in \
+             {}",
+            path.display()
+        );
+        return ExitCode::FAILURE;
+    }
     let mut syncers = JoinSet::new();
     for mailbox in config.mailboxes {
+        let is_loss_confirmed = confirmed.as_ref() == Some(&mailbox.address);
         syncers.spawn(keep_syncing(
             config.account.clone(),
             mailbox,

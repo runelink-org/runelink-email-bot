@@ -22,14 +22,15 @@ use crate::{
     host::{Host, HostError, HostResult, MAX_TITLE_CHARS, request},
     imap::{Folder, FolderKind},
     index::{EmailId, Identity, Index, read_messages},
+    mailbox::Mailbox,
     parse,
     sender::{self, Origin},
     sync::{Mail, Pending, Repeats},
 };
 
-/// How much earlier an email must have been in no folder already to count as
-/// deleted. It may only be moving to a folder that was already checked.
-const MISSING_FOR: Duration = Duration::from_secs(30);
+/// How long an email has to be in no folder to be deleted here too. Until then,
+/// it may come back, such as with a folder that is only gone for a while.
+const MISSING_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// How long to wait for the copy among the sent emails of one that the mailbox
 /// got from its own address.
@@ -40,7 +41,7 @@ const SENT_DELAY: time::Duration = time::Duration::minutes(3);
 const BATCH: usize = 20;
 
 /// If at least this many emails, and more than one in `SUSPICIOUS_SHARE`, are
-/// gone, something else is more likely than that all of them were deleted.
+/// missing, something else is more likely than that all of them were deleted.
 const SUSPICIOUS_LOSS: usize = 10;
 const SUSPICIOUS_SHARE: usize = 4;
 
@@ -61,10 +62,7 @@ pub struct Forum {
     pub host: Host,
     pub channel: ServerChannel,
     pub index: Index,
-    /// How many emails there were when too many of them went missing. Until
-    /// they are back or someone confirms it, nothing is deleted. The forum's
-    /// metadata has this too, so that it outlasts the connection.
-    pub deletions_held_from: Option<usize>,
+    pub mailbox: Mailbox,
 }
 
 impl Forum {
@@ -354,48 +352,59 @@ impl Forum {
         mail: &mut Mail,
         synced_at: Instant,
     ) -> HostResult<()> {
-        let emails = &self.index.emails;
-        let missing_since = emails.values().filter_map(|it| it.missing_since);
-        let Some(first) = missing_since.clone().min() else {
-            mail.is_loss_confirmed = false;
-            return self.hold_deletions(None).await;
-        };
-        let count = missing_since.count();
-        // New ones don't make it less suspicious
-        let known = emails.values().filter(|it| it.known_since <= first);
-        let known = known.count();
-        let known = self.deletions_held_from.map_or(known, |it| it.min(known));
-        let is_suspicious = is_suspicious(count, known);
-        let is_missing = |since: Option<Instant>| {
-            since.is_some_and(|since| {
-                synced_at.saturating_duration_since(since) >= MISSING_FOR
-            })
-        };
-        let mut missing = HashMap::<ServerThreadId, Vec<MessageRef>>::new();
-        for email in emails.values().filter(|it| is_missing(it.missing_since)) {
-            missing
-                .entry(email.thread_id)
-                .or_default()
-                .push(email.message_ref.clone());
-        }
-        if !is_suspicious {
-            self.hold_deletions(None).await?;
-        }
-        if missing.is_empty() || mail.may_miss_emails() {
-            return Ok(());
-        }
-        if is_suspicious && !mail.is_loss_confirmed {
-            if self.deletions_held_from.is_none() {
-                log::error!(
-                    "{count} of {known} emails are no longer in the mailbox, so \
-                     nothing is deleted until they are back. If they are meant \
-                     to be gone, run the bot once with --delete-missing"
+        let Some(first) = mail.missing.values().min().copied() else {
+            let is_confirmed = std::mem::take(&mut mail.is_loss_confirmed);
+            if is_confirmed || self.mailbox.deletions_held {
+                log::info!(
+                    "No emails are missing from {} any more",
+                    self.mailbox.address
                 );
             }
-            return self.hold_deletions(Some(known)).await;
+            return self.hold_deletions(false).await;
+        };
+        // New ones don't make a loss less suspicious
+        let is_new = |id: &EmailId| {
+            mail.posted
+                .get(id)
+                .is_some_and(|posted| posted.was_after(first))
+        };
+        let known = self.index.emails.keys().filter(|id| !is_new(id)).count();
+        // Others may only be moving to a folder that was already checked
+        let is_lost = |since: Instant| since < synced_at;
+        let lost = mail.missing.values().filter(|since| is_lost(**since));
+        let lost = lost.count();
+        let is_held = self.mailbox.deletions_held;
+        if must_hold(is_held, lost, known) && !mail.is_loss_confirmed {
+            if !is_held {
+                log::error!(
+                    "{lost} of {known} emails are no longer in {}. {}",
+                    self.mailbox.address,
+                    self.mailbox.hold_notice()
+                );
+            }
+            return self.hold_deletions(true).await;
+        }
+        let is_confirmed = mail.is_loss_confirmed && !mail.may_miss_emails();
+        let mut missing = HashMap::<ServerThreadId, Vec<MessageRef>>::new();
+        for (id, since) in &mail.missing {
+            if (is_confirmed && is_lost(*since)
+                || synced_at.saturating_duration_since(*since) >= MISSING_FOR)
+                && let Some(email) = self.index.emails.get(id)
+            {
+                missing
+                    .entry(email.thread_id)
+                    .or_default()
+                    .push(email.message_ref.clone());
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
         }
         let count = missing.values().map(Vec::len).sum::<usize>();
-        log::info!("Emails gone from the mailbox: {count}");
+        log::info!(
+            "Emails deleted since they are gone from {}: {count}",
+            self.mailbox.address
+        );
         for (thread_id, message_refs) in missing {
             match self.delete_from_post(thread_id, message_refs).await {
                 Err(error) if error.is_isolated() => {
@@ -407,9 +416,12 @@ impl Forum {
         Ok(())
     }
 
-    /// Remember whether too many emails are missing to delete any.
-    async fn hold_deletions(&mut self, from: Option<usize>) -> HostResult<()> {
-        if std::mem::replace(&mut self.deletions_held_from, from) == from {
+    /// Remember whether too many emails are missing to delete any. The forum's
+    /// metadata has it, so that it outlasts the bot.
+    async fn hold_deletions(&mut self, is_held: bool) -> HostResult<()> {
+        let before =
+            std::mem::replace(&mut self.mailbox.deletions_held, is_held);
+        if before == is_held {
             return Ok(());
         }
         let channel = request!(
@@ -420,12 +432,7 @@ impl Forum {
             ClientWsReply::ChannelsGetById(channel) => channel
         )?;
         let mut metadata = channel.metadata.unwrap_or_default();
-        if let Some(Value::Object(email)) = metadata.get_mut("email") {
-            email.remove("deletions_held_from");
-            if let Some(from) = from {
-                email.insert("deletions_held_from".into(), from.into());
-            }
-        }
+        metadata.insert("email".into(), json!(self.mailbox));
         request!(
             self.host,
             ClientWsRequest::ChannelsUpdate {
@@ -694,8 +701,10 @@ impl Forum {
     }
 }
 
-fn is_suspicious(missing: usize, known: usize) -> bool {
-    missing >= SUSPICIOUS_LOSS && missing * SUSPICIOUS_SHARE > known
+/// Whether to delete nothing while emails are missing. Once that is so, it stays
+/// until all of them are back, since the rest of a loss is no less suspicious.
+fn must_hold(is_held: bool, lost: usize, known: usize) -> bool {
+    is_held || lost >= SUSPICIOUS_LOSS && lost * SUSPICIOUS_SHARE > known
 }
 
 /// The metadata has the whole subject, which replies are compared with.
@@ -725,12 +734,14 @@ mod tests {
 
     #[test]
     fn many_missing_emails_are_suspicious() {
-        for (missing, known) in [(12, 12), (12, 13), (10, 39)] {
-            assert!(is_suspicious(missing, known));
+        for (lost, known) in [(12, 12), (12, 13), (10, 39)] {
+            assert!(must_hold(false, lost, known));
         }
-        for (missing, known) in [(9, 9), (10, 40), (100, 10_000)] {
-            assert!(!is_suspicious(missing, known));
+        for (lost, known) in [(9, 9), (10, 40), (100, 10_000)] {
+            assert!(!must_hold(false, lost, known));
         }
+        // Most of a loss came back
+        assert!(must_hold(true, 14, 70));
     }
 
     #[test]

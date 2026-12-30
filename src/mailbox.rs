@@ -11,7 +11,7 @@ use runelink_types::{
     metadata::Metadata,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use time::{Date, OffsetDateTime};
 
 use crate::{
@@ -46,17 +46,42 @@ type Result<T> = std::result::Result<T, Error>;
 
 /// What a forum's metadata says about its mailbox.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct Mailbox {
-    address: String,
+pub struct Mailbox {
+    pub address: String,
     /// The bot that posts in it, since another wouldn't know which emails are
     /// there.
     bot: UserRef,
     /// Emails from before this day stay in the mailbox only. It is fixed, so
     /// that emails don't leave the forum as they get older.
     synced_since: Date,
-    /// See [`Forum::deletions_held_from`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    deletions_held_from: Option<usize>,
+    /// Whether so many emails went missing that nothing is deleted until all are
+    /// back or someone confirms it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deletions_held: bool,
+}
+
+impl Mailbox {
+    /// Read the metadata of a forum, unless it is another mailbox's. If it is
+    /// damaged, a new forum would have everything twice.
+    fn read(email: &Value, address: &str) -> Result<Option<Self>> {
+        if email["address"].as_str().is_some_and(|it| it != address) {
+            return Ok(None);
+        }
+        Self::deserialize(email).map(Some).map_err(|error| {
+            Error::Setup(format!(
+                "the `email` metadata of a forum is damaged: {error}. Repair it, \
+                 or delete the forum"
+            ))
+        })
+    }
+
+    pub fn hold_notice(&self) -> String {
+        format!(
+            "Nothing is deleted until all missing emails are back. If they are \
+             meant to be gone, run the bot once with --delete-missing {}",
+            self.address
+        )
+    }
 }
 
 pub struct Syncer {
@@ -124,18 +149,19 @@ impl Syncer {
             index.emails.len(),
             index.chains.len()
         );
+        if mailbox.deletions_held && !self.mail.is_loss_confirmed {
+            log::error!("{}", mailbox.hold_notice());
+        }
         self.mail.forget_unposted(&index);
         let mut forum = Forum {
             host,
             channel,
             index,
-            deletions_held_from: mailbox.deletions_held_from,
+            mailbox,
         };
         let sync = async {
             loop {
-                let Err(error) = self
-                    .sync_until_failure(&mut forum, mailbox.synced_since)
-                    .await;
+                let Err(error) = self.sync_until_failure(&mut forum).await;
                 match error {
                     // The host's connection is still fine
                     Error::Imap(ref cause) => {
@@ -157,8 +183,8 @@ impl Syncer {
     async fn sync_until_failure(
         &mut self,
         forum: &mut Forum,
-        since: Date,
     ) -> Result<Infallible> {
+        let since = forum.mailbox.synced_since;
         let config = &self.config;
         let mail = &mut self.mail;
         let authserv_id = config.authserv_id.as_deref();
@@ -180,7 +206,7 @@ impl Syncer {
                     &folders,
                     since,
                     authserv_id,
-                    &mut forum.index,
+                    &forum.index,
                 )
                 .await?;
             forum.post(mail, &folders, config).await?;
@@ -248,17 +274,17 @@ impl Syncer {
                 host.bot
             )));
         }
-        let mut forums = server
-            .channels
-            .into_iter()
-            .filter(ServerChannel::is_forum)
-            .filter_map(|channel| {
-                let metadata = channel.metadata.as_ref()?.get("email")?;
-                let mailbox = Mailbox::deserialize(metadata).ok()?;
-                (mailbox.address == self.config.address)
-                    .then_some((channel, mailbox))
-            })
-            .collect::<Vec<_>>();
+        let mut forums = Vec::new();
+        for channel in server.channels {
+            let metadata = channel.metadata.as_ref();
+            if channel.is_forum()
+                && let Some(email) = metadata.and_then(|it| it.get("email"))
+                && let Some(mailbox) =
+                    Mailbox::read(email, &self.config.address)?
+            {
+                forums.push((channel, mailbox));
+            }
+        }
         forums.sort_by_key(|(channel, _)| channel.created_at);
         if let Some(id) = self.forum_id {
             forums.retain(|(channel, _)| channel.id == id);
@@ -294,7 +320,7 @@ impl Syncer {
             address: self.config.address.clone(),
             bot: host.bot.clone(),
             synced_since: (OffsetDateTime::now_utc() - history).date(),
-            deletions_held_from: None,
+            deletions_held: false,
         };
         let email = ("email".to_string(), json!(mailbox));
         let new_channel = NewServerChannel {
@@ -314,5 +340,37 @@ impl Syncer {
         )?;
         log::info!("Created a forum for {}", self.config.address);
         Ok((channel, mailbox))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forums_say_whose_they_are_and_what_is_held() {
+        let email = json!({
+            "address": "a@b.c",
+            "bot": { "name": "bot", "host": "example.com" },
+            "synced_since": [2026, 1],
+        });
+        let mut mailbox = Mailbox::read(&email, "a@b.c").unwrap().unwrap();
+        assert!(!mailbox.deletions_held);
+        assert_eq!(json!(mailbox), email);
+        assert!(Mailbox::read(&email, "d@b.c").unwrap().is_none());
+        mailbox.deletions_held = true;
+        let read = Mailbox::read(&json!(mailbox), "a@b.c").unwrap();
+        assert_eq!(read, Some(mailbox));
+        for (key, value) in [
+            ("address", json!(null)),
+            ("bot", json!("nobody")),
+            ("synced_since", json!("2026")),
+            ("deletions_held", json!("yes")),
+        ] {
+            let mut damaged = email.clone();
+            damaged[key] = value;
+            assert!(Mailbox::read(&damaged, "a@b.c").is_err(), "{key}");
+        }
+        assert!(Mailbox::read(&json!("x"), "a@b.c").is_err());
     }
 }

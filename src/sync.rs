@@ -24,9 +24,9 @@ const BATCH: usize = 200;
 
 /// How long to leave out an email that couldn't be read twice.
 const LEFT_OUT_FOR: Duration = Duration::from_secs(60 * 60);
-/// How long nothing is taken for deleted while something can't be read, since
-/// it may have been moved there.
-const BLOCKS_DELETING_FOR: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long something that can't be read counts as a place where emails may
+/// have been moved to.
+const MAY_HAVE_EMAILS_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// How often to do something for an email or post right away. After that, it has
 /// to wait each time.
@@ -81,6 +81,10 @@ impl Repeats {
         self.count += 1;
         self.last = Some(Instant::now());
     }
+
+    pub fn was_after(&self, time: Instant) -> bool {
+        self.last.is_some_and(|last| last > time)
+    }
 }
 
 /// An email that has no message yet.
@@ -116,8 +120,9 @@ pub struct Mail {
     /// may keep undoing it.
     pub updated: HashMap<ServerThreadId, (PostState, Repeats)>,
     unreadable: HashMap<Place, Unreadable>,
-    /// Since when folders are gone that had emails which are in no other.
-    unlisted: HashMap<String, Instant>,
+    /// Since when posted emails are in no folder. This starts again with the
+    /// bot, so they may be kept for longer.
+    pub missing: HashMap<EmailId, Instant>,
     /// Whether someone said that a loss of many emails is right.
     pub is_loss_confirmed: bool,
     /// Whether to read emails one by one, to find one that can't be read.
@@ -141,46 +146,27 @@ impl Mail {
         folders: &[Folder],
         since: Date,
         authserv_id: Option<&str>,
-        index: &mut Index,
+        index: &Index,
     ) -> ImapResult<Instant> {
         let started_at = Instant::now();
         let is_listed =
             |name: &str| folders.iter().any(|folder| folder.name == name);
-        self.unlisted.retain(|name, _| !is_listed(name));
+        self.folders.retain(|name, _| is_listed(name));
         self.unreadable.retain(|place, _| is_listed(&place.folder));
         for folder in folders {
             self.sync_folder(connection, folder, since, authserv_id, index)
                 .await?;
         }
         self.is_careful = false;
-        let unlisted = self
-            .folders
-            .extract_if(|name, _| !is_listed(name))
-            .collect::<Vec<_>>();
         let found = self
             .folders
             .values()
             .flat_map(|copies| copies.by_uid.values())
             .map(|copy| &*copy.id)
             .collect::<HashSet<_>>();
-        for (name, copies) in unlisted {
-            // Unless it was only renamed
-            if copies.by_uid.values().any(|it| !found.contains(&*it.id)) {
-                log::warn!(
-                    "The mailbox no longer has folder {name}. Its emails count \
-                     as deleted in a day"
-                );
-                self.unlisted.insert(name, started_at);
-            }
-        }
         self.pending.retain(|id, _| found.contains(&**id));
-        for (id, email) in &mut index.emails {
-            if found.contains(&**id) {
-                email.missing_since = None;
-            } else {
-                email.missing_since.get_or_insert(started_at);
-            }
-        }
+        let missing = index.emails.keys().filter(|id| !found.contains(&***id));
+        self.missing = still_missing(&self.missing, missing, started_at);
         Ok(started_at)
     }
 
@@ -390,14 +376,22 @@ impl Mail {
     }
 
     /// Whether some emails may not be known since they, or a folder, can't be
-    /// read or are gone. Such as one that seems to be deleted, but was moved there.
+    /// read. Such as one that seems to be deleted, but was moved there.
     pub fn may_miss_emails(&self) -> bool {
         self.unreadable
             .values()
-            .map(|it| it.since)
-            .chain(self.unlisted.values().copied())
-            .any(|since| since.elapsed() < BLOCKS_DELETING_FOR)
+            .any(|it| it.since.elapsed() < MAY_HAVE_EMAILS_FOR)
     }
+}
+
+/// Since when emails are missing, given those that were before and are now.
+fn still_missing<'a>(
+    before: &HashMap<EmailId, Instant>,
+    now: impl Iterator<Item = &'a EmailId>,
+    synced_at: Instant,
+) -> HashMap<EmailId, Instant> {
+    now.map(|id| (id.clone(), *before.get(id).unwrap_or(&synced_at)))
+        .collect()
 }
 
 fn place(folder: &Folder, uid_validity: u32, uid: u32) -> Place {
@@ -419,6 +413,25 @@ impl std::fmt::Display for Place {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_emails_that_come_back_start_again() {
+        let start = Instant::now();
+        let later = |hours: u64| start + Duration::from_secs(hours * 60 * 60);
+        let mut missing = HashMap::new();
+        for (hour, gone, since) in [
+            (0, vec!["a", "b"], vec![("a", 0), ("b", 0)]),
+            (1, vec!["a", "b", "c"], vec![("a", 0), ("b", 0), ("c", 1)]),
+            (2, vec!["a"], vec![("a", 0)]),
+            (3, vec!["a", "b"], vec![("a", 0), ("b", 3)]),
+        ] {
+            let gone = gone.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+            missing = still_missing(&missing, gone.iter(), later(hour));
+            let since =
+                since.iter().map(|(id, at)| (id.to_string(), later(*at)));
+            assert_eq!(missing, since.collect::<HashMap<_, _>>());
+        }
+    }
 
     #[test]
     fn repeats_slow_down() {

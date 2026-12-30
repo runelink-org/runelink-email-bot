@@ -1,10 +1,7 @@
 //! What the bot posted before, from the metadata of its posts and messages. It
 //! is only kept in memory, and read again whenever the bot signs in.
 
-use std::{
-    collections::{HashMap, HashSet},
-    time::Instant,
-};
+use std::collections::{HashMap, HashSet};
 
 use futures_util::{StreamExt, TryStreamExt, stream};
 use runelink_types::{
@@ -80,10 +77,6 @@ pub struct Posted {
     pub message_ref: MessageRef,
     /// Whether it started the post, which puts its message in the forum.
     pub is_starter: bool,
-    /// Since when the bot knows its message.
-    pub known_since: Instant,
-    /// Since when it seems to be gone from the mailbox.
-    pub missing_since: Option<Instant>,
     header_id: Option<String>,
     received_at: OffsetDateTime,
     hidden_quote_of: Option<EmailId>,
@@ -228,13 +221,10 @@ impl Index {
                 .insert(chain.thread.id);
         }
         self.fingerprints.insert(fingerprint, id.clone());
-        let known = self.emails.get(&id);
         let posted = Posted {
             thread_id: chain.thread.id,
             message_ref: message.to_ref(),
             is_starter,
-            known_since: known.map_or_else(Instant::now, |it| it.known_since),
-            missing_since: known.and_then(|it| it.missing_since),
             header_id: stored.message_id,
             received_at: stored.received_at,
             hidden_quote_of,
