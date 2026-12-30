@@ -1,0 +1,7 @@
+# Rust build
+target/
+
+# Local settings and secrets
+/config.toml
+/secrets/
+*.env
