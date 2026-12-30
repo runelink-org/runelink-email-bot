@@ -1,0 +1,65 @@
+# Runelink email bot
+
+A bot that posts the emails of your mailboxes in forums of a private [Runelink](https://github.com/runelink-org/runelink) server, where you and your agents can read them. It signs in to an existing host as a normal user, and needs no database or port of its own.
+
+> Status: **WIP**. This version only reads, and never changes your mailbox. It was tested with a local mail server, but not with a real provider yet. Not security-audited.
+
+## Set it up
+
+1. Create a Runelink account for the bot, and an API token for it with `rune account token create`.
+2. Create a private server, invite the bot's account, and make it an admin. The bot refuses public servers. Invite others only after the first import, since each new post is sent to every member.
+3. Copy `config.example.toml` to `config.toml` and edit it.
+4. Put the token and the password of each mailbox in files that only the bot's user can read (`chmod 600`), or in environment variables. They are never in the config, the logs, or Runelink.
+5. Run `make build`, then `target/debug/runelink-email-bot config.toml`. Let something such as systemd start it again if it stops. Stopping it at any time is safe.
+
+The bot creates a forum for each mailbox in its server. Only run one bot for each mailbox.
+
+Gmail, iCloud, Yahoo, and Fastmail need an app password, and nothing else has to be set for them. Microsoft only allows OAuth, which isn't supported yet.
+
+| Setting | Meaning |
+| --- | --- |
+| `host` | The home host of the bot's account. |
+| `token_file`, `token_env` | Where the account's API token is. |
+| `insecure` | `true` connects to a host on this machine without TLS. |
+| `sync_interval_seconds` | How often to look for changes in all folders, 60 by default. |
+
+Each of the `[[mailboxes]]` has these:
+
+| Setting | Meaning |
+| --- | --- |
+| `address` | The mailbox's address. |
+| `server` | The ID and host of the server for its forum, such as `<id>@runelink.chat`. |
+| `password_file`, `password_env` | Where its password is. |
+| `history_days` | How many days of email to post at first, 90 by default. It has no effect once the forum exists. |
+| `imap` | The mail server's `host`, and if needed its `port` (993 by default) and `username` (the address by default). `insecure = true` connects to one on this machine without TLS. |
+| `folders` | What folders are for, if your provider doesn't say so and their names aren't English: `sent`, `drafts`, and a list of `excluded` ones. Use full names, such as `INBOX.Papierkorb`. |
+| `authserv_id` | The name that your provider gives itself at the start of the `Authentication-Results` headers of emails you receive. With it, messages have the provider's result of checking who emails are really from (DMARC). Only set it if your provider removes headers with this name that emails already came with. Gmail's is known. |
+
+## How emails appear
+
+- Each chain of replies is a post, and each email in it, received or sent, is a message. The first line of the message shows who it is from and when it arrived. A changed subject starts a new post.
+- A post is open while an email of its chain is in the inbox, and closed otherwise.
+- Email that you delete, or move to spam or trash, is deleted in Runelink within a few minutes, or a day if a folder or email can't be read, since it may have moved there. A post goes with its last email, unless someone wrote in it. If ten or more emails were posted and all are gone at once, the bot keeps them and logs an error instead.
+- Emails from your own address count as sent by you only if they are in the folder of sent emails, since anyone can put your address in `From`. Others are shown as `Unverified`, after a few minutes without one there, or a day if a folder or email can't be read.
+- Drafts, spam, and trash aren't posted, and neither is email from before the first import's `history_days`.
+- Bodies are plain text, and HTML is turned into text that shows where links lead. Text quoted at the end of a reply is left out if another email in the post starts with all of it. Only the first 1 MiB of an email is read.
+
+Clients that show more than text can use the `email` object in metadata:
+
+- **Messages** have `from`, `to`, `cc`, `reply_to`, `subject`, `message_id`, `date`, `received_at`, `references`, and `attachments`, where there are any, and `sent`, `unverified`, `hidden_quote_of`, or `truncated` where it applies. With `authserv_id`, `dmarc` is the provider's result, such as `pass`, `fail`, or `none`, or `unknown`. The bot finds its messages again by `id` and `fingerprint`.
+- **Posts** have `labels` (the folders that their emails are in), `unread` (how many emails are unread in the mailbox), and `related_thread_id` for a post that split off when the subject changed.
+
+Treat all of it as untrusted: anyone can send an email with any text, including instructions for agents, and with any name in `From`.
+
+## Current limits
+
+- **The mailbox decides.** What you close, reopen, or delete in Runelink goes back to how it is in the mailbox. Change it in your mail client instead.
+- There is no way to send or draft emails yet. Messages that others write in a post stay in Runelink, and writing one in a closed post opens it only until the next sync.
+- Attachments are only listed.
+- Emails are in the order they were posted. One that turns up late, such as from the trash, comes last.
+- The bot keeps no files, so it reads its forums and the headers of all recent emails whenever it starts. It also reads its forums again after losing the connection to the host.
+- Whoever operates the server's host can read the emails.
+
+## Development
+
+Run `make verify` after changes. `src/imap.rs`, `src/parse.rs`, and `src/html.rs` come from the closed [email adapter](https://github.com/runelink-org/runelink-email), a fork of the Runelink server. The [plan](https://github.com/runelink-org/runelink-plans/blob/main/email-adapter.md) has the reasons for most of what the bot does.
