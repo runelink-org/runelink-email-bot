@@ -297,7 +297,7 @@ impl Mail {
         authserv_id: Option<&str>,
         index: &Index,
     ) -> ImapResult<EmailId> {
-        let fingerprint = parse::fingerprint(&headers.raw);
+        let fingerprint = parse::fingerprint(&headers.raw, headers.size);
         let fingerprint_text = parse::hex(&fingerprint);
         if let Some(id) = self
             .ids

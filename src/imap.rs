@@ -117,6 +117,8 @@ pub struct FolderState {
 
 pub struct Headers {
     pub uid: u32,
+    /// Of the whole email.
+    pub size: u32,
     pub raw: Vec<u8>,
 }
 
@@ -358,11 +360,17 @@ impl Connection {
     /// The headers of emails in the open folder. Emails that are gone are
     /// left out.
     pub async fn headers(&mut self, uids: &[u32]) -> ImapResult<Vec<Headers>> {
-        let query = format!("(UID BODY.PEEK[HEADER]<0.{MAX_HEADER_BYTES}>)");
+        let query = format!(
+            "(UID RFC822.SIZE BODY.PEEK[HEADER]<0.{MAX_HEADER_BYTES}>)"
+        );
         self.fetch(uids, &query, |values| {
             Some(Headers {
                 uid: find(values, |value| match value {
                     AttributeValue::Uid(uid) => Some(*uid),
+                    _ => None,
+                })?,
+                size: find(values, |value| match value {
+                    AttributeValue::Rfc822Size(size) => Some(*size),
                     _ => None,
                 })?,
                 raw: find(values, body_section)?,

@@ -84,8 +84,9 @@ pub struct Attachment {
 
 /// Something that is the same for each copy of an email in a mailbox, given its
 /// headers. The ID and sender aren't enough, since anyone who got an email can
-/// forge another with both. How it was delivered tells them apart.
-pub fn fingerprint(headers: &[u8]) -> [u8; 32] {
+/// forge another with both. How it was delivered tells them apart. Without an
+/// ID, such as in reports that a script sends, its size does too.
+pub fn fingerprint(headers: &[u8], size: u32) -> [u8; 32] {
     let message = MessageParser::default()
         .parse_headers(headers)
         .unwrap_or_default();
@@ -99,6 +100,9 @@ pub fn fingerprint(headers: &[u8]) -> [u8; 32] {
             let value = String::from_utf8_lossy(header.raw_value());
             parts.extend([name.into(), value.trim().into()]);
         }
+    }
+    if message.message_id().is_none() {
+        parts.push(size.to_string());
     }
     hash(parts.iter().map(|part| &**part))
 }
@@ -629,7 +633,7 @@ mod tests {
 
     #[test]
     fn copies_share_a_fingerprint_that_forgeries_do_not() {
-        let print = |headers: &str| fingerprint(headers.as_bytes());
+        let print = |headers: &str| fingerprint(headers.as_bytes(), 1);
         let email = print(
             "Message-ID: <1@a>\r\nFrom: Alice <ALICE@a.com>\r\nSubject: x\r\n\r\n",
         );
@@ -656,6 +660,10 @@ mod tests {
         );
         let without_id = print("From: a@a.com\r\nSubject: x\r\n\r\n");
         assert_ne!(without_id, print("From: a@a.com\r\nSubject: y\r\n\r\n"));
+        assert_ne!(
+            without_id,
+            fingerprint(b"From: a@a.com\r\nSubject: x\r\n\r\n", 2)
+        );
     }
 
     #[test]
@@ -664,7 +672,7 @@ mod tests {
             let raw = format!(
                 "From: me@a.com\nMessage-ID: <1@a>\n{headers}\nSee you"
             );
-            text_hash(&parse_text(&raw), &fingerprint(raw.as_bytes()))
+            text_hash(&parse_text(&raw), &fingerprint(raw.as_bytes(), 1))
         };
         let email = hash("To: Bo <bo@b.com>\n");
         assert_eq!(email, hash("Received: from a list\nTo: Bo <bo@b.com>\n"));
@@ -807,7 +815,7 @@ mod tests {
         runelink_types::metadata::validate_metadata(&metadata).unwrap();
         for raw in ["", "\n", ":", "From:\n\n", "From: <>\nSubject:\n\n"] {
             parse_text(raw);
-            fingerprint(raw.as_bytes());
+            fingerprint(raw.as_bytes(), 1);
         }
     }
 
