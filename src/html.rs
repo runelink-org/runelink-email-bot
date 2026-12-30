@@ -12,22 +12,25 @@ use html5ever::{
         Tokenizer, states::RawKind,
     },
 };
+use url::Url;
 
 /// How much to read before looking at the time.
 const CHUNK_BYTES: usize = 4 * 1024;
 const MAX_QUOTE_DEPTH: usize = 5;
+/// Links that are longer than this are shortened where there is no room.
+const MAX_LINK_CHARS: usize = 40;
 /// More text than this is cut off anyway.
 pub const MAX_TEXT_BYTES: usize = 256 * 1024;
 
 /// Read HTML until a deadline or a lot of text, returning its text and whether
-/// that is all. Where links lead is cut off after `max_link_chars`.
+/// that is all. `shorten_links` only shows the host that long links lead to.
 pub fn to_text(
     html: &str,
     deadline: Instant,
-    max_link_chars: usize,
+    shorten_links: bool,
 ) -> (String, bool) {
     let writer = Writer {
-        max_link_chars,
+        shorten_links,
         ..Default::default()
     };
     let tokenizer =
@@ -71,7 +74,7 @@ struct Writer {
     hidden: Vec<LocalName>,
     /// The target of the open link, and where its text starts.
     link: Option<(String, usize)>,
-    max_link_chars: usize,
+    shorten_links: bool,
 }
 
 impl TokenSink for Sink {
@@ -262,9 +265,11 @@ impl Writer {
         };
         let text = self.text[start..].trim();
         let is_said = without_scheme(text) == without_scheme(&target);
-        let target = match target.char_indices().nth(self.max_link_chars) {
-            Some((end, _)) => format!("{}…", &target[..end]),
-            None => target,
+        let is_long = target.chars().count() > MAX_LINK_CHARS;
+        let target = if self.shorten_links && is_long {
+            link_host(&target).unwrap_or_else(|| "long link".into())
+        } else {
+            target
         };
         if text.is_empty() {
             self.write(&target);
@@ -338,6 +343,19 @@ fn link_target(href: &str) -> Option<String> {
     }
 }
 
+/// The host that a link really leads to. The start of a link can look like
+/// another one, such as in `https://bank.example%2F@evil.example`.
+fn link_host(target: &str) -> Option<String> {
+    let url = if target.starts_with("//") {
+        Url::parse(&format!("https:{target}"))
+    } else {
+        Url::parse(target)
+    };
+    let url = url.ok()?;
+    let host = url.host_str()?;
+    matches!(url.scheme(), "https" | "http").then(|| host.into())
+}
+
 fn without_spaces(href: &str) -> String {
     href.split_whitespace().collect()
 }
@@ -359,7 +377,7 @@ mod tests {
     const MAX_TIME: Duration = Duration::from_secs(2);
 
     fn text_of(html: &str) -> String {
-        to_text(html, Instant::now() + MAX_TIME, usize::MAX).0
+        to_text(html, Instant::now() + MAX_TIME, false).0
     }
 
     #[test]
@@ -414,13 +432,13 @@ mod tests {
         ] {
             let deadline = Instant::now() + MAX_TIME;
             assert_eq!(
-                to_text(html, deadline, usize::MAX),
+                to_text(html, deadline, false),
                 (text.into(), true),
                 "{html}"
             );
         }
         let deadline = Instant::now() + MAX_TIME;
-        assert!(!to_text("a<div hidden>b", deadline, usize::MAX).1);
+        assert!(!to_text("a<div hidden>b", deadline, false).1);
     }
 
     #[test]
@@ -454,6 +472,33 @@ mod tests {
         ] {
             assert_eq!(text_of(html), text, "{html}");
         }
+    }
+
+    #[test]
+    fn short_links_show_the_real_host() {
+        let path = "x".repeat(MAX_LINK_CHARS);
+        for (link, short) in [
+            (
+                "https://www.bank.example%2Fsignin@evil.example/",
+                "evil.example",
+            ),
+            ("https://bank.example:x@evil.example:81/", "evil.example"),
+            ("HTTPS://evil.example\\@bank.example/", "evil.example"),
+            ("//evil.example/bank.example/", "evil.example"),
+            ("https://b\u{e4}nk.example/", "xn--bnk-qla.example"),
+            ("https://[bank.example/", "long link"),
+            ("bank.example/", "long link"),
+            ("mailto:a@bank.example?subject=", "long link"),
+            ("app://bank.example%2F/", "long link"),
+        ] {
+            let html = format!("<a href='{link}{path}'>a</a>");
+            let deadline = Instant::now() + MAX_TIME;
+            let (text, _) = to_text(&html, deadline, true);
+            assert_eq!(text, format!("a ({short})"), "{link}");
+        }
+        let html = "<a href='https://a.b/c'>a</a>";
+        let deadline = Instant::now() + MAX_TIME;
+        assert_eq!(to_text(html, deadline, true).0, "a (https://a.b/c)");
     }
 
     #[test]

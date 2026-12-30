@@ -29,7 +29,7 @@ fn escape_line(line: &str, keep_blocks: bool, escaped: &mut String) {
     let mut before_run = ' ';
     for (at, c) in line.char_indices() {
         let rest = &line[at..];
-        if starts_url(rest) {
+        if starts_url(rest, before) {
             is_url = true;
         } else if c.is_whitespace() || matches!(c, '<' | '>' | '"') {
             is_url = false;
@@ -86,12 +86,16 @@ fn starts_block(text: &str) -> bool {
         .any(|mark| text.starts_with(mark))
 }
 
-fn starts_url(text: &str) -> bool {
-    ["https://", "http://"].iter().any(|scheme| {
+/// Whether a link starts here, given what is before it.
+fn starts_url(text: &str, before: char) -> bool {
+    let starts_with = |start: &str| {
         text.as_bytes()
-            .get(..scheme.len())
-            .is_some_and(|start| start.eq_ignore_ascii_case(scheme.as_bytes()))
-    })
+            .get(..start.len())
+            .is_some_and(|it| it.eq_ignore_ascii_case(start.as_bytes()))
+    };
+    starts_with("https://")
+        || starts_with("http://")
+        || starts_with("www.") && !before.is_alphanumeric()
 }
 
 #[cfg(test)]
@@ -132,6 +136,8 @@ mod tests {
             ),
             ("https://a.b/\n*c*", "https://a.b/\n\\*c\\*"),
             ("<https://a.b/>*c*", r"<https://a.b/>\*c\*"),
+            ("www.x.com/_a_ _b_", r"www.x.com/%5Fa_ \_b_"),
+            ("awww. _b_", r"awww. \_b_"),
         ] {
             assert_eq!(escape(text), escaped, "{text}");
         }

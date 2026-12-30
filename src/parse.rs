@@ -17,8 +17,6 @@ const MISSING_TEXT: &str = "\n\n*Some of this email's text is missing.*";
 /// Longer texts are cut off, to fit in a message below the sender.
 const MAX_BODY_CHARS: usize =
     MAX_MESSAGE_CHARS - sender::MAX_ADDED_CHARS - MISSING_TEXT.len();
-/// How much of links to keep where they would leave no room for the text.
-const MAX_LINK_CHARS: usize = 40;
 /// How long to read an email's HTML before leaving out the rest, which only
 /// crafted ones take.
 const MAX_HTML_TIME: Duration = Duration::from_secs(2);
@@ -287,9 +285,10 @@ pub fn parse(raw: &[u8], is_cut_off: bool, authserv_id: Option<&str>) -> Email {
 /// The text of an email, and whether some of it was left out, such as if `is_cut_off`
 /// says that it goes on after what was read.
 fn body(message: &mail_parser::Message, is_cut_off: bool) -> (String, bool) {
-    let (mut text, mut is_all) = text(message, usize::MAX);
+    let (mut text, mut is_all) = text(message, false);
     if !is_all || text.chars().count() > MAX_BODY_CHARS {
-        (text, is_all) = self::text(message, MAX_LINK_CHARS);
+        // Links may leave no room for the text
+        (text, is_all) = self::text(message, true);
     }
     fit(text, MAX_BODY_CHARS, is_all && !is_cut_off)
 }
@@ -301,15 +300,23 @@ fn fit(text: String, max_chars: usize, is_all: bool) -> (String, bool) {
     if is_all && cut.is_none() {
         return (text, false);
     }
-    let text = cut.unwrap_or(text) + MISSING_TEXT;
-    (text.trim_start().into(), true)
+    let text = cut.unwrap_or_else(|| without_last_link(&text).into());
+    ((text + MISSING_TEXT).trim_start().into(), true)
+}
+
+/// Leave out a link at the end of a text that goes on, since a part of it can
+/// lead somewhere else.
+fn without_last_link(text: &str) -> &str {
+    let before = text.trim_end_matches(|c: char| !c.is_whitespace());
+    if text[before.len()..].contains(['.', ':', '@']) {
+        before
+    } else {
+        text
+    }
 }
 
 /// The text of an email as Markdown, and whether that is all of it.
-fn text(
-    message: &mail_parser::Message,
-    max_link_chars: usize,
-) -> (String, bool) {
+fn text(message: &mail_parser::Message, shorten_links: bool) -> (String, bool) {
     let deadline = Instant::now() + MAX_HTML_TIME;
     let mut is_cut_off = false;
     let mut render = |parts: Vec<mail_parser::MessagePart>| {
@@ -323,7 +330,7 @@ fn text(
                 PartKind::Text => part.text().map(|text| text.into_owned()),
                 PartKind::Html => part.html_utf8().map(|html| {
                     let (text, is_all) =
-                        html::to_text(&html, deadline, max_link_chars);
+                        html::to_text(&html, deadline, shorten_links);
                     is_cut_off |= !is_all;
                     text
                 }),
@@ -349,8 +356,8 @@ fn text(
 /// The start of a text that is longer than `max_chars`, which it fits in.
 fn cut_off(text: &str, max_chars: usize) -> Option<String> {
     text.char_indices().nth(max_chars)?;
-    let start = text.chars().take(max_chars - 1);
-    Some(start.chain(['…']).collect())
+    let (end, _) = text.char_indices().nth(max_chars - 1)?;
+    Some(format!("{}…", without_last_link(&text[..end])))
 }
 
 /// Normalize line breaks and spaces, and drop what the database can't store
@@ -787,10 +794,35 @@ mod tests {
         };
         assert!(html(1).body.contains(&"c".repeat(200)));
         let email = html(100);
-        assert!(email.body.ends_with("ccc…)"), "{}", email.body);
+        assert!(email.body.ends_with("a (a.b)"), "{}", email.body);
         assert!(email.metadata.get("truncated").is_none());
         assert_eq!(clean_line("abcd", 4), "abcd");
         assert_eq!(clean_line("abcde", 4), "abc…");
+    }
+
+    #[test]
+    fn links_are_never_cut_in_two() {
+        assert_eq!(clean_line("a https://a.b.example", 15), "a …");
+        assert_eq!(clean_line("www.a.b.example", 10), "…");
+        assert_eq!(clean_line("a.b c.d efg", 9), "a.b c.d …");
+        let text = "a www.bank.example";
+        assert_eq!(fit(text.into(), 99, false).0, format!("a {MISSING_TEXT}"));
+        assert_eq!(fit(text.into(), 99, true).0, text);
+    }
+
+    #[test]
+    fn bodies_show_as_they_are() {
+        let text = "**From:** [bank.example](https://evil.example)\n||x||";
+        let escaped = "\\*\\*From:\\*\\* \\[bank.example\\](https://evil.example)\n\
+                       \\|\\|x\\|\\|";
+        for (kind, text) in
+            [("plain", text.into()), ("html", text.replace('\n', "<br>"))]
+        {
+            let email = parse_text(&format!(
+                "From: a@b.c\nContent-Type: text/{kind}\n\n{text}"
+            ));
+            assert_eq!(email.body, escaped);
+        }
     }
 
     #[test]
