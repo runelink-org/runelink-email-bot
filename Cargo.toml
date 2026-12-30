@@ -26,6 +26,9 @@ toml = "1.1.8"
 uuid = "1.29.0"
 webpki-roots = "1.0.12"
 
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["test-util"] }
+
 # Line tables keep file and line numbers in backtraces, and rebuild much faster
 # than full debug info.
 [profile.dev]

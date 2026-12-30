@@ -65,6 +65,7 @@ pub struct Syncer {
     /// Once it was found.
     forum_id: Option<ServerChannelId>,
     mail: Mail,
+    may_idle: bool,
     retry_delay: Duration,
 }
 
@@ -81,6 +82,7 @@ impl Syncer {
             config,
             forum_id: None,
             mail: Mail::new(is_loss_confirmed),
+            may_idle: true,
             retry_delay: MIN_RETRY_DELAY,
         }
     }
@@ -136,7 +138,12 @@ impl Syncer {
                     .await;
                 match error {
                     // The host's connection is still fine
-                    Error::Imap(_) => self.wait_after(&error).await,
+                    Error::Imap(ref cause) => {
+                        if matches!(cause, ImapError::NoIdle) {
+                            self.may_idle = false;
+                        }
+                        self.wait_after(&error).await;
+                    }
                     error => return Err(error),
                 }
             }
@@ -155,7 +162,8 @@ impl Syncer {
         let config = &self.config;
         let mail = &mut self.mail;
         let authserv_id = config.authserv_id.as_deref();
-        let mut connection = Connection::open(&config.imap).await?;
+        let mut connection =
+            Connection::open(&config.imap, self.may_idle).await?;
         let mut is_first = true;
         loop {
             let started = Instant::now();

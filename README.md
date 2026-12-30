@@ -62,6 +62,10 @@ Treat all of it as untrusted: anyone can send an email with any text, including 
 - The bot keeps no files, so it reads its forums and the headers of all recent emails whenever it starts. It also reads its forums again after losing the connection to the host.
 - Whoever operates the server's host can read the emails.
 
+## Open points
+
+- **Should a message that a person deletes in Runelink stay deleted?** For now, the mailbox decides, so the bot posts it again.
+
 ## Development
 
 Run `make verify` after changes. `src/imap.rs`, `src/parse.rs`, and `src/html.rs` come from the closed [email adapter](https://github.com/runelink-org/runelink-email), a fork of the Runelink server. The [plan](https://github.com/runelink-org/runelink-plans/blob/main/email-adapter.md) has the reasons for most of what the bot does.

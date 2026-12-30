@@ -40,6 +40,10 @@ pub enum ImapError {
     Login(String),
     #[error("the server took too long to answer")]
     Timeout,
+    #[error(
+        "the server refuses to tell about new emails, so the bot will look"
+    )]
+    NoIdle,
     #[error("the server doesn't list an inbox")]
     NoInbox,
     // Those errors have everything that was read, such as emails
@@ -149,9 +153,14 @@ async fn limited<T, E: Into<ImapError>>(
 }
 
 impl Connection {
-    pub async fn open(login: &Login) -> ImapResult<Self> {
+    /// `may_idle` says whether to ask the server to tell about new emails.
+    pub async fn open(login: &Login, may_idle: bool) -> ImapResult<Self> {
         let stream = limited(TIMEOUT, connect(login)).await?;
-        Self::log_in(stream, &login.username, login.password.expose()).await
+        let password = login.password.expose();
+        let mut connection =
+            Self::log_in(stream, &login.username, password).await?;
+        connection.can_idle &= may_idle;
+        Ok(connection)
     }
 
     async fn log_in(
@@ -424,7 +433,8 @@ impl Connection {
 
     /// Wait for something to change in a folder, or at most for `timeout`,
     /// returning whether it did. Servers that can't tell are only given the
-    /// time.
+    /// time. If one only says so now, this fails with [`ImapError::NoIdle`],
+    /// since the library can't go on with the connection.
     pub async fn wait(
         mut self,
         folder: &Folder,
@@ -436,7 +446,20 @@ impl Connection {
         }
         self.examine(folder).await?;
         let mut idle = self.session.idle();
-        limited(TIMEOUT, idle.init()).await?;
+        // The library waits for more after a `NO`, and fails with the reason
+        // after a `BAD`. Without a reason, the connection ended.
+        limited(TIMEOUT, idle.init())
+            .await
+            .map_err(|error| match &error {
+                ImapError::Timeout => ImapError::NoIdle,
+                ImapError::Imap(Error::Io(io))
+                    if io.kind() == std::io::ErrorKind::ConnectionRefused
+                        && !io.to_string().is_empty() =>
+                {
+                    ImapError::NoIdle
+                }
+                _ => error,
+            })?;
         let (response, _interrupt) = idle.wait_with_timeout(timeout);
         // The timeout given starts again with each keepalive
         let changed = match tokio::time::timeout(timeout, response).await {
@@ -678,12 +701,12 @@ mod tests {
         }
     }
 
-    /// Read an inbox with one email from a server that gives this answer, or
-    /// ends the connection, to the first command that contains `word`.
-    async fn read_inbox(
+    /// Connect to a server with one email that gives this answer, or ends the
+    /// connection, to the first command that contains `word`.
+    async fn log_in(
         word: &'static str,
         answer: Option<&'static str>,
-    ) -> ImapResult<usize> {
+    ) -> ImapResult<Connection> {
         let (ours, theirs) = tokio::io::duplex(4096);
         tokio::spawn(async move {
             let (read, mut write) = tokio::io::split(theirs);
@@ -692,7 +715,7 @@ mod tests {
             while let Some(command) = commands.next_line().await? {
                 let (tag, command) = command.split_once(' ').unwrap();
                 let data = match command.split_whitespace().next().unwrap() {
-                    "CAPABILITY" => "* CAPABILITY IMAP4rev1\r\n",
+                    "CAPABILITY" => "* CAPABILITY IMAP4rev1 IDLE\r\n",
                     "LIST" => "* LIST () \"/\" INBOX\r\n",
                     "EXAMINE" => "* 1 EXISTS\r\n* OK [UIDVALIDITY 7] valid\r\n",
                     "UID" => "* SEARCH 5\r\n",
@@ -713,8 +736,14 @@ mod tests {
             }
             std::io::Result::Ok(())
         });
-        let mut connection =
-            Connection::log_in(Box::new(ours), "me", "password").await?;
+        Connection::log_in(Box::new(ours), "me", "password").await
+    }
+
+    async fn read_inbox(
+        word: &'static str,
+        answer: Option<&'static str>,
+    ) -> ImapResult<usize> {
+        let mut connection = log_in(word, answer).await?;
         let folders = connection.folders(&FolderNames::default()).await?;
         let since = Date::from_calendar_date(2026, time::Month::May, 1);
         let state = connection.open_folder(&folders[0], since.unwrap()).await?;
@@ -731,6 +760,24 @@ mod tests {
             }
             let error = read_inbox(word, None).await.unwrap_err();
             assert!(!error.is_refusal(), "{word}: {error}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn servers_may_refuse_to_idle() {
+        let inbox = Folder {
+            name: "INBOX".into(),
+            title: "INBOX".into(),
+            kind: FolderKind::Inbox,
+        };
+        for (answer, is_refusal) in
+            [(Some("BAD no"), true), (Some("NO no"), true), (None, false)]
+        {
+            let connection = log_in("IDLE", answer).await.unwrap();
+            let result = connection.wait(&inbox, TIMEOUT).await;
+            let error = result.err().unwrap();
+            let is_no_idle = matches!(error, ImapError::NoIdle);
+            assert_eq!(is_no_idle, is_refusal, "{error}");
         }
     }
 }
