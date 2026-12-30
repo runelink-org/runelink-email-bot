@@ -294,18 +294,6 @@ fn body(message: &mail_parser::Message, is_cut_off: bool) -> (String, bool) {
     fit(text, MAX_BODY_CHARS, is_all && !is_cut_off)
 }
 
-/// Add text that was left out from the end of a message, returning whether some
-/// of it is missing since it is too long.
-pub fn restore_text(message: &str, text: &str) -> (String, bool) {
-    let max_chars = MAX_MESSAGE_CHARS - MISSING_TEXT.len();
-    let quote = text.lines().map(|line| format!("\n> {line}"));
-    fit(
-        message.to_string() + &quote.collect::<String>(),
-        max_chars,
-        true,
-    )
-}
-
 /// Cut off a text that is too long, and say in it if some is missing, returning
 /// whether that is so.
 fn fit(text: String, max_chars: usize, is_all: bool) -> (String, bool) {
@@ -803,20 +791,6 @@ mod tests {
         assert!(email.metadata.get("truncated").is_none());
         assert_eq!(clean_line("abcd", 4), "abcd");
         assert_eq!(clean_line("abcde", 4), "abc…");
-    }
-
-    #[test]
-    fn left_out_text_can_be_restored() {
-        let others = ["Hi\n\nthere".to_string()];
-        let body = "Ok\nAlice wrote:\n> Hi\n>\n> there";
-        let (start, _) = known_quote(body, &others).unwrap();
-        let (restored, is_cut_off) =
-            restore_text(body[..start].trim_end(), &others[0]);
-        assert_eq!(restored, "Ok\nAlice wrote:\n> Hi\n> \n> there");
-        assert!(!is_cut_off);
-        let (restored, is_cut_off) = restore_text("a", &"b".repeat(20_000));
-        assert_eq!(restored.chars().count(), MAX_MESSAGE_CHARS);
-        assert!(is_cut_off);
     }
 
     #[test]

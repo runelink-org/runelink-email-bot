@@ -211,6 +211,7 @@ impl Syncer {
                 .await?;
             forum.post(mail, &folders, config).await?;
             forum.delete_missing(mail, synced_at).await?;
+            forum.restore_quotes(mail).await?;
             forum.apply_updates(mail)?;
             forum.update_posts(mail, &folders).await?;
             self.retry_delay = MIN_RETRY_DELAY;

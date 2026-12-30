@@ -29,9 +29,6 @@ const THREAD_PAGE_LIMIT: u32 = 100;
 const MESSAGE_PAGE_LIMIT: u32 = 50;
 /// How many of a chain's last emails to look for a quote in.
 const QUOTABLE_EMAILS: usize = 50;
-/// How much text of an email and what it quotes to compare quotes to, which is
-/// more than an email can have.
-const MAX_QUOTABLE_BYTES: usize = 100_000;
 
 /// Names an email by [`parse::text_hash`].
 pub type EmailId = String;
@@ -43,12 +40,20 @@ pub struct Identity {
     pub id: EmailId,
     /// See [`parse::fingerprint`].
     pub fingerprint: String,
-    /// The email whose text was left out from the end of this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hidden_quote_of: Option<EmailId>,
+    pub hidden_quote: Option<HiddenQuote>,
     /// The emails it follows, nearest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub references: Vec<String>,
+}
+
+/// What was left out from the end of a message, since another has it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HiddenQuote {
+    /// The email that it quotes.
+    pub of: EmailId,
+    /// Kept to show it once that email has no message any more.
+    pub text: String,
 }
 
 /// The rest of what the bot reads from there, which [`parse`] and [`sender`]
@@ -79,7 +84,7 @@ pub struct Posted {
     pub is_starter: bool,
     header_id: Option<String>,
     received_at: OffsetDateTime,
-    hidden_quote_of: Option<EmailId>,
+    pub hidden_quote: Option<HiddenQuote>,
     text: String,
 }
 
@@ -207,7 +212,7 @@ impl Index {
         let Identity {
             id,
             fingerprint,
-            hidden_quote_of,
+            hidden_quote,
             references,
         } = stored.identity;
         chain.base_subject.get_or_insert_with(|| {
@@ -227,7 +232,7 @@ impl Index {
             is_starter,
             header_id: stored.message_id,
             received_at: stored.received_at,
-            hidden_quote_of,
+            hidden_quote,
             text: sender::text_of(body).into(),
         };
         self.emails.insert(id, posted);
@@ -339,39 +344,6 @@ impl Index {
         (!email.is_starter).then_some(email.message_ref.id)
     }
 
-    /// The emails whose text was left out from the end of a post's other emails,
-    /// if they are among those that go. Returns the message of each of the
-    /// others, with that text and the email that follows in what it quotes.
-    pub fn lost_quotes(
-        &self,
-        thread_id: ServerThreadId,
-        gone: &HashSet<MessageId>,
-    ) -> Vec<(MessageRef, String, Option<EmailId>)> {
-        let find_gone = |id: &EmailId| {
-            self.emails
-                .get(id)
-                .filter(|email| gone.contains(&email.message_ref.id))
-        };
-        self.emails_of(thread_id)
-            .filter(|(_, email)| !gone.contains(&email.message_ref.id))
-            .filter_map(|(_, email)| {
-                let mut next = &email.hidden_quote_of;
-                let mut texts = Vec::new();
-                while let Some(email) = next.as_ref().and_then(find_gone)
-                    // They only refer to earlier ones
-                    && texts.len() < self.emails.len()
-                {
-                    texts.push(&*email.text);
-                    next = &email.hidden_quote_of;
-                }
-                (!texts.is_empty()).then(|| {
-                    let message_ref = email.message_ref.clone();
-                    (message_ref, texts.join("\n"), next.clone())
-                })
-            })
-            .collect()
-    }
-
     /// The texts of a post's last emails, with what they quote.
     pub fn quotable_texts(
         &self,
@@ -382,22 +354,12 @@ impl Index {
         emails.truncate(QUOTABLE_EMAILS);
         emails
             .into_iter()
-            .map(|(id, email)| (id, self.whole_text(email)))
+            .map(|(id, email)| {
+                let quote = email.hidden_quote.as_ref();
+                let quote = quote.map_or("", |quote| &*quote.text);
+                (id, format!("{}\n{quote}", email.text))
+            })
             .unzip()
-    }
-
-    fn whole_text(&self, email: &Posted) -> String {
-        let mut text = email.text.clone();
-        let mut quoted = &email.hidden_quote_of;
-        while text.len() < MAX_QUOTABLE_BYTES
-            && let Some(email) =
-                quoted.as_ref().and_then(|id| self.emails.get(id))
-        {
-            text.push('\n');
-            text.push_str(&email.text);
-            quoted = &email.hidden_quote_of;
-        }
-        text
     }
 }
 

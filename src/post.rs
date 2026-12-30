@@ -11,7 +11,8 @@ use runelink_types::{
     MessageIdempotencyKey, MessageRef, MessageUpdate, NewMessage,
     NewServerThread, ServerChannel, ServerChannelRef, ServerChannelUpdate,
     ServerThread, ServerThreadId, ServerThreadRef, ServerThreadUpdate,
-    ServerVisibility, metadata::Metadata,
+    ServerVisibility,
+    metadata::{Metadata, validate_metadata},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -21,7 +22,7 @@ use crate::{
     config::MailboxConfig,
     host::{Host, HostError, HostResult, MAX_TITLE_CHARS, request},
     imap::{Folder, FolderKind},
-    index::{EmailId, Identity, Index, read_messages},
+    index::{EmailId, HiddenQuote, Identity, Index, read_messages},
     mailbox::Mailbox,
     parse,
     sender::{self, Origin},
@@ -186,7 +187,7 @@ impl Forum {
         let mut identity = Identity {
             id: id.clone(),
             fingerprint: pending.fingerprint.clone(),
-            hidden_quote_of: None,
+            hidden_quote: None,
             references: email.references.clone(),
         };
         let chain = chains.iter().find(|chain| chain.is_about(&base_subject));
@@ -201,12 +202,26 @@ impl Forum {
         let text_channel_ref = thread.text_channel_ref();
         let thread_id = thread.id;
         let (ids, texts) = self.index.quotable_texts(thread_id);
-        let mut body = &*email.body;
-        if let Some((start, other)) = parse::known_quote(body, &texts) {
-            body = &body[..start];
-            identity.hidden_quote_of = ids.get(other).map(|id| (*id).clone());
-        }
+        let body = &*email.body;
         let mut message = self.new_message(pending, &identity, origin, body);
+        if let Some((start, other)) = parse::known_quote(body, &texts)
+            && let Some(of) = ids.get(other)
+        {
+            let (body, quote) = body.split_at(start);
+            identity.hidden_quote = Some(HiddenQuote {
+                of: (*of).clone(),
+                text: quote.into(),
+            });
+            let short = self.new_message(pending, &identity, origin, body);
+            // It may be too much for the metadata
+            if short
+                .metadata
+                .as_ref()
+                .is_some_and(|metadata| validate_metadata(metadata).is_ok())
+            {
+                message = short;
+            }
+        }
         message.reply_to = email
             .references
             .first()
@@ -481,11 +496,6 @@ impl Forum {
             self.index.remove_thread(thread_id);
             return Ok(());
         }
-        for (message_ref, text, next) in
-            self.index.lost_quotes(thread_id, &gone)
-        {
-            self.restore_quote(message_ref, &text, next).await?;
-        }
         for message_ref in message_refs {
             let message_id = message_ref.id;
             request!(
@@ -498,27 +508,46 @@ impl Forum {
         Ok(())
     }
 
-    /// Add the text of deleted emails to a message that it was left out from.
+    /// Show the quotes that were left out of messages for emails that are gone,
+    /// whoever deleted them.
+    pub async fn restore_quotes(&mut self, mail: &Mail) -> HostResult<()> {
+        let lost = self
+            .index
+            .emails
+            .values()
+            .filter_map(|email| {
+                let quote = email.hidden_quote.as_ref()?;
+                let is_there = self.index.emails.contains_key(&quote.of)
+                    || mail.pending.contains_key(&quote.of);
+                (!is_there)
+                    .then(|| (email.message_ref.clone(), quote.text.clone()))
+            })
+            .collect::<Vec<_>>();
+        for (message_ref, quote) in lost {
+            let id = message_ref.id;
+            match self.restore_quote(message_ref, &quote).await {
+                Err(error) if error.is_isolated() => {
+                    log::error!("Failed to update message {id}: {error}");
+                }
+                result => result?,
+            }
+        }
+        Ok(())
+    }
+
     async fn restore_quote(
         &mut self,
         message_ref: MessageRef,
-        text: &str,
-        next: Option<EmailId>,
+        quote: &str,
     ) -> HostResult<()> {
         let message = self.get_message(message_ref.clone()).await?;
         let Some(body) = message.content.body() else {
             return Ok(());
         };
-        let (body, is_cut_off) = parse::restore_text(body, text);
+        let body = format!("{body}\n{quote}");
         let mut metadata = message.metadata.unwrap_or_default();
         if let Some(Value::Object(email)) = metadata.get_mut("email") {
-            email.remove("hidden_quote_of");
-            if let Some(next) = next {
-                email.insert("hidden_quote_of".into(), next.into());
-            }
-            if is_cut_off {
-                email.insert("truncated".into(), true.into());
-            }
+            email.remove("hidden_quote");
         }
         let message = request!(
             self.host,
