@@ -26,7 +26,7 @@ use crate::{
 /// Follows a text that isn't complete. Senders can't write it like this, since
 /// what they write is escaped.
 const MISSING_TEXT: &str = "\n\n*Some of this email's text is missing.*";
-/// Longer texts are cut off, to fit in a message below the sender.
+/// Longer texts are cut off, to fit in a message with what the bot adds.
 const MAX_BODY_CHARS: usize =
     MAX_MESSAGE_CHARS - sender::MAX_ADDED_CHARS - MISSING_TEXT.len();
 /// How long to read an email's HTML before leaving out the rest, which only
@@ -42,9 +42,8 @@ const MAX_NAME_CHARS: usize = 200;
 const MAX_FILES: usize = 30;
 /// Longer ones, with their dot, don't say what kind of file it is.
 const MAX_FILE_ENDING_BYTES: usize = 16;
-/// These have to leave room for the text.
-pub const MAX_SENDER_CHARS: usize = 100;
-pub const MAX_ADDRESS_CHARS: usize = 254;
+const MAX_SENDER_CHARS: usize = 100;
+const MAX_ADDRESS_CHARS: usize = 254;
 const MAX_SUBJECT_CHARS: usize = 500;
 /// Below the limit for all metadata of a message.
 const MAX_METADATA_BYTES: usize = 48 * 1024;
@@ -1013,42 +1012,16 @@ mod tests {
 
     #[test]
     fn long_emails_fit_in_a_message() {
-        use crate::sender::{Origin, show};
-        use runelink_types::{Host, NewMessage, UserRef};
-        use time::OffsetDateTime;
-
-        // These take several bytes each, and İ is longer in lower case
-        for (letter, origin) in [
-            ("İ", Origin::Received),
-            ("😀", Origin::Received),
-            ("*", Origin::Received),
-            ("*", Origin::Unverified),
-        ] {
-            let long = letter.repeat(30_000);
+        // Some take several bytes each, and what is escaped takes two characters
+        for letter in ["😀", "*"] {
             let email = parse_text(&format!(
-                "From: \"{}\" <{}@b.c>\n\n{long}",
-                letter.repeat(300),
-                letter.repeat(100),
+                "From: a@b.c\n\n{}",
+                letter.repeat(30_000)
             ));
             assert_eq!(email.metadata["truncated"], true);
             let text = email.body.strip_suffix(MISSING_TEXT).unwrap();
-            // What is escaped takes two
             let count = text.chars().count();
             assert!((MAX_BODY_CHARS - 1..=MAX_BODY_CHARS).contains(&count));
-            assert!(email.from.address.ends_with("@b.c"));
-            let mut message = NewMessage {
-                author: UserRef::new("b".into(), Host::parse("b.c").unwrap()),
-                body: email.body,
-                reply_to: None,
-                metadata: None,
-                attachments: Vec::new(),
-                idempotency_key: None,
-                profile_id: None,
-                displayed_created_at: None,
-            };
-            let time = OffsetDateTime::UNIX_EPOCH;
-            show(&mut message, &email.from, origin, time, 100_000, true);
-            assert!(message.body.chars().count() <= MAX_MESSAGE_CHARS);
         }
         let most = "😀".repeat(MAX_BODY_CHARS);
         let email = parse_text(&format!("From: a@b.c\n\n{most}"));

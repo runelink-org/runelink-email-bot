@@ -13,7 +13,9 @@ use runelink_types::{
     ServerThread, ServerThreadId, ServerThreadRef, ServerThreadUpdate,
     ServerVisibility,
     asset::{AssetId, MAX_ATTACHMENTS},
+    channel::TextChannelOwner,
     metadata::{Metadata, validate_metadata},
+    profile::{NewProfile, ProfileId},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -201,8 +203,9 @@ impl Forum {
                 }
                 // One that can't be posted doesn't hold up the others
                 Err(Error::Host(error)) if error.is_isolated() => {
-                    // It may be about a file, and not the email
-                    pending.is_refused = (!has_attachments || is_last_try)
+                    // It may be about a file, or a profile that was deleted
+                    // meanwhile, and not the email
+                    pending.is_refused = is_last_try
                         && error.refusal() == Some(&HostErrorKind::BadRequest);
                     let next = if pending.is_refused {
                         "It is left out until the bot starts again"
@@ -281,6 +284,44 @@ impl Forum {
         Ok(Some(uploads))
     }
 
+    /// The profile that shows who an email is from. Emails of one sender share
+    /// it.
+    async fn sender_profile(
+        &self,
+        email: &Email,
+        origin: Origin,
+    ) -> HostResult<ProfileId> {
+        let name = sender::name(email, origin);
+        match self.profile(&name).await {
+            Err(error)
+                if error.refusal() == Some(&HostErrorKind::BadRequest) =>
+            {
+                self.profile(&sender::plain_name(&name)).await
+            }
+            found => found,
+        }
+    }
+
+    /// Find or create a profile with a name.
+    async fn profile(&self, name: &str) -> HostResult<ProfileId> {
+        if let Some(id) = self.index.find_profile(name) {
+            return Ok(id);
+        }
+        let created = request!(
+            self.host,
+            ClientWsRequest::ProfilesCreate {
+                host: self.channel.host.clone(),
+                owner: TextChannelOwner::Server(self.channel.server_id),
+                new_profile: NewProfile {
+                    display_name: name.into(),
+                    bio: None,
+                },
+            },
+            ClientWsReply::ProfilesCreate(created) => created
+        )?;
+        Ok(created.profile.id)
+    }
+
     /// Post an email as a message of its chain's post, or as a new post.
     async fn post_email(
         &mut self,
@@ -292,6 +333,7 @@ impl Forum {
         let email = uploads.email.as_ref().unwrap_or(&pending.email);
         let base_subject =
             parse::base_subject(email.subject.as_deref().unwrap_or_default());
+        let profile_id = self.sender_profile(email, origin).await?;
         let chains = self.index.find_chains(&email.header_ids());
         let mut identity = Identity {
             id: id.clone(),
@@ -307,6 +349,7 @@ impl Forum {
                 &uploads,
                 &identity,
                 origin,
+                profile_id,
                 &email.body,
             );
             return self.create_post(id, pending, message, related).await;
@@ -317,8 +360,9 @@ impl Forum {
         let thread_id = thread.id;
         let (ids, texts) = self.index.quotable_texts(thread_id);
         let body = &*email.body;
-        let mut message =
-            self.new_message(pending, &uploads, &identity, origin, body);
+        let mut message = self.new_message(
+            pending, &uploads, &identity, origin, profile_id, body,
+        );
         if let Some((start, other)) = parse::known_quote(body, &texts)
             && let Some(of) = ids.get(other)
         {
@@ -327,8 +371,9 @@ impl Forum {
                 of: (*of).clone(),
                 text: quote.into(),
             });
-            let short =
-                self.new_message(pending, &uploads, &identity, origin, body);
+            let short = self.new_message(
+                pending, &uploads, &identity, origin, profile_id, body,
+            );
             // It may be too much for the metadata
             if short
                 .metadata
@@ -443,6 +488,7 @@ impl Forum {
         uploads: &Uploads,
         identity: &Identity,
         origin: Origin,
+        profile_id: ProfileId,
         body: &str,
     ) -> NewMessage {
         let body = match body.trim_end() {
@@ -454,13 +500,24 @@ impl Forum {
         if let Ok(Value::Object(identity)) = serde_json::to_value(identity) {
             email.extend(identity);
         }
-        if origin == Origin::Sent {
-            // Nobody checks these
-            email.remove("dmarc");
+        match origin {
+            Origin::Sent => {
+                // Nobody checks these
+                email.remove("dmarc");
+                email.insert("sent".into(), json!(true));
+            }
+            Origin::Unverified => {
+                email.insert("unverified".into(), json!(true));
+            }
+            Origin::Received => {}
         }
-        let mut message = NewMessage {
+        let missing = read.attachment_count - uploads.asset_ids.len();
+        if missing > 0 {
+            email.insert("missing_attachments".into(), json!(missing));
+        }
+        NewMessage {
             author: self.host.bot.clone(),
-            body: body.into(),
+            body: sender::with_note(body, missing, read.is_cut_off),
             reply_to: None,
             metadata: Some(Metadata::from_iter([(
                 "email".to_string(),
@@ -468,19 +525,9 @@ impl Forum {
             )])),
             attachments: uploads.asset_ids.clone(),
             idempotency_key: None,
-            // Its name and time are shown by `sender::show`
-            profile_id: None,
-            displayed_created_at: None,
-        };
-        sender::show(
-            &mut message,
-            &read.from,
-            origin,
-            pending.received_at,
-            read.attachment_count - uploads.asset_ids.len(),
-            read.is_cut_off,
-        );
-        message
+            profile_id: Some(profile_id),
+            displayed_created_at: Some(pending.received_at),
+        }
     }
 
     /// Delete the messages of emails that were deleted, and the posts that
