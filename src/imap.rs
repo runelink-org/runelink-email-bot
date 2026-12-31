@@ -13,6 +13,7 @@ use async_imap::{
     },
 };
 use base64::{Engine as _, alphabet::Alphabet, engine};
+use sha2::{Digest, Sha256};
 use time::{Date, OffsetDateTime, macros::format_description};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -26,9 +27,12 @@ use crate::config::{FolderNames, Login};
 const TIMEOUT: Duration = Duration::from_secs(60);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Emails that are larger are only read up to here, which leaves out most
-/// attachments but hardly any text.
+/// Emails that are larger are only read up to here at first, which leaves out
+/// most attachments but hardly any text.
 const MAX_EMAIL_BYTES: u32 = 1024 * 1024;
+/// How much to read of an email to get its attachments, which is more than most
+/// providers allow for one.
+const MAX_WHOLE_EMAIL_BYTES: u32 = 64 * 1024 * 1024;
 /// How much to read of headers, which are read for many emails at once.
 const MAX_HEADER_BYTES: u32 = 64 * 1024;
 
@@ -56,6 +60,11 @@ pub enum ImapError {
 }
 
 impl ImapError {
+    /// An error that only affects one email, such as if reading it panicked.
+    pub fn unreadable(error: &str) -> Self {
+        Error::No(error.to_string()).into()
+    }
+
     /// Whether the server answered that it won't do it, which leaves the
     /// connection usable.
     pub fn is_refusal(&self) -> bool {
@@ -131,6 +140,29 @@ pub struct RawEmail {
     pub raw: Vec<u8>,
     /// Whether `raw` is only the start of the email.
     pub is_cut_off: bool,
+}
+
+impl RawEmail {
+    /// A hash of what is read of the email at first.
+    pub fn start_hash(&self) -> [u8; 32] {
+        let end = self.raw.len().min(MAX_EMAIL_BYTES as usize);
+        Sha256::digest(&self.raw[..end]).into()
+    }
+}
+
+/// Whether an email goes on after the `max_bytes` that were read. Servers may
+/// get its size wrong.
+fn is_cut_off(raw: &[u8], size: u32, max_bytes: u32) -> bool {
+    raw.len() >= max_bytes as usize && size != max_bytes
+}
+
+/// Where a copy of an email is.
+#[derive(Clone)]
+pub struct EmailPlace {
+    /// As the server spells it.
+    pub folder: String,
+    pub uid_validity: u32,
+    pub uid: u32,
 }
 
 pub struct Connection {
@@ -298,8 +330,8 @@ impl Connection {
 
     /// Open a folder to only read it, returning how many emails it has and what
     /// its UIDs are valid for.
-    async fn examine(&mut self, folder: &Folder) -> ImapResult<(u32, u32)> {
-        let name = quoted(&folder.name)?;
+    async fn examine(&mut self, folder: &str) -> ImapResult<(u32, u32)> {
+        let name = quoted(folder)?;
         let mut exists = None;
         let mut uid_validity = None;
         self.run(TIMEOUT, format!("EXAMINE {name}"), |response| {
@@ -330,7 +362,7 @@ impl Connection {
         folder: &Folder,
         since: Date,
     ) -> ImapResult<FolderState> {
-        let (exists, uid_validity) = self.examine(folder).await?;
+        let (exists, uid_validity) = self.examine(&folder.name).await?;
         let since = since
             .format(format_description!(
                 "[day padding:none]-[month repr:short]-[year]"
@@ -388,26 +420,51 @@ impl Connection {
         .await
     }
 
-    /// An email in the open folder, unless it is gone.
+    /// The start of an email in the open folder, unless it is gone.
     pub async fn email(
         &mut self,
         headers: &Headers,
     ) -> ImapResult<Option<RawEmail>> {
-        let query =
-            format!("(UID INTERNALDATE BODY.PEEK[]<0.{MAX_EMAIL_BYTES}>)");
+        self.read_email(headers.uid, MAX_EMAIL_BYTES).await
+    }
+
+    /// An email with its attachments, unless it is gone. This opens its folder.
+    pub async fn whole_email(
+        &mut self,
+        place: &EmailPlace,
+    ) -> ImapResult<Option<RawEmail>> {
+        let (_, uid_validity) = self.examine(&place.folder).await?;
+        if uid_validity != place.uid_validity {
+            return Ok(None);
+        }
+        self.read_email(place.uid, MAX_WHOLE_EMAIL_BYTES).await
+    }
+
+    async fn read_email(
+        &mut self,
+        uid: u32,
+        max_bytes: u32,
+    ) -> ImapResult<Option<RawEmail>> {
+        let query = format!(
+            "(UID INTERNALDATE RFC822.SIZE BODY.PEEK[]<0.{max_bytes}>)"
+        );
         let emails = self
-            .fetch(&[headers.uid], &query, |values| {
+            .fetch(&[uid], &query, |values| {
                 let received_at = find(values, |value| match value {
                     AttributeValue::InternalDate(date) => parse_date(date),
                     _ => None,
                 })?;
+                let size = find(values, |value| match value {
+                    AttributeValue::Rfc822Size(size) => Some(*size),
+                    _ => None,
+                })?;
                 let mut raw = find(values, body_section)?;
                 // Some servers send more than they are asked for
-                raw.truncate(MAX_EMAIL_BYTES as usize);
+                raw.truncate(max_bytes as usize);
                 Some(RawEmail {
                     // Later emails can't be posted before one from the future
                     received_at: received_at.min(OffsetDateTime::now_utc()),
-                    is_cut_off: raw.len() >= MAX_EMAIL_BYTES as usize,
+                    is_cut_off: is_cut_off(&raw, size, max_bytes),
                     raw,
                 })
             })
@@ -444,7 +501,7 @@ impl Connection {
             tokio::time::sleep(timeout).await;
             return Ok((self, false));
         }
-        self.examine(folder).await?;
+        self.examine(&folder.name).await?;
         let mut idle = self.session.idle();
         // The library waits for more after a `NO`, and fails with the reason
         // after a `BAD`. Without a reason, the connection ended.

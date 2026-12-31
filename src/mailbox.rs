@@ -32,7 +32,7 @@ const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 const REFUSED_RETRY_DELAY: Duration = Duration::from_secs(300);
 
 #[derive(Debug, thiserror::Error)]
-enum Error {
+pub enum Error {
     #[error("mail server: {0}")]
     Imap(#[from] ImapError),
     #[error("host: {0}")]
@@ -210,7 +210,7 @@ impl Syncer {
                 &forum.index,
             )
             .await?;
-            forum.post(mail, &folders, config).await?;
+            forum.post(mail, &mut connection, &folders, config).await?;
             forum.delete_missing(mail).await?;
             forum.restore_quotes(mail).await?;
             forum.apply_updates(mail)?;
@@ -239,7 +239,7 @@ impl Syncer {
                     &forum.index,
                 )
                 .await?;
-                forum.post(mail, &folders, config).await?;
+                forum.post(mail, &mut connection, &folders, config).await?;
                 forum.apply_updates(mail)?;
                 forum.update_posts(mail, &folders).await?;
             }

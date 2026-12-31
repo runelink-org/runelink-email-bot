@@ -17,7 +17,7 @@ const GAP: &str = "\n\n";
 /// The most characters that [`show`] adds to a message: a name and an address,
 /// where each may be escaped, and some more.
 pub const MAX_ADDED_CHARS: usize =
-    2 * (parse::MAX_SENDER_CHARS + parse::MAX_ADDRESS_CHARS) + 80;
+    2 * (parse::MAX_SENDER_CHARS + parse::MAX_ADDRESS_CHARS) + 100;
 
 /// Whether an email is from the mailbox itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,12 +31,16 @@ pub enum Origin {
 }
 
 /// Show who an email is from and when it arrived, at the top of its message,
-/// whose metadata has the rest of what is known about it.
+/// whose metadata has the rest of what is known about it. `missing_attachments`
+/// is how many it had that the message doesn't have, and `may_miss_more` says
+/// that it may have had others.
 pub fn show(
     message: &mut NewMessage,
     from: &Address,
     origin: Origin,
     received_at: OffsetDateTime,
+    missing_attachments: usize,
+    may_miss_more: bool,
 ) {
     let received_at = received_at.to_offset(UtcOffset::UTC);
     let (date, hour, minute) =
@@ -59,9 +63,24 @@ pub fn show(
             }
             Origin::Received => None,
         };
+        if missing_attachments > 0 {
+            email.insert(
+                "missing_attachments".into(),
+                json!(missing_attachments),
+            );
+        }
     }
+    let missing = match missing_attachments {
+        0 if may_miss_more => " · Attachments may be missing".into(),
+        0 => String::new(),
+        count => {
+            let least = if may_miss_more { "At least " } else { "" };
+            let are = if count == 1 { " is" } else { "s are" };
+            format!(" · {least}{count} attachment{are} missing")
+        }
+    };
     message.body = format!(
-        "{} · {date} {hour:02}:{minute:02} UTC{GAP}{}",
+        "{} · {date} {hour:02}:{minute:02} UTC{missing}{GAP}{}",
         name(from, origin, is_failed),
         message.body
     );
@@ -109,7 +128,7 @@ mod tests {
 
     #[test]
     fn messages_show_senders_whose_text_can_be_read_back() {
-        let show = |name: &str, address: &str, origin, dmarc: &str| {
+        let show = |name: &str, address: &str, origin, dmarc: &str, missing| {
             let host = Host::parse("example.com").unwrap();
             let mut message = NewMessage {
                 author: UserRef::new("bot".into(), host),
@@ -119,14 +138,18 @@ mod tests {
                     "email".into(),
                     json!({ "dmarc": dmarc }),
                 )])),
+                attachments: Vec::new(),
                 idempotency_key: None,
+                profile_id: None,
+                displayed_created_at: None,
             };
             let from = Address {
                 address: address.into(),
                 name: Some(name.into()),
             };
             let time = OffsetDateTime::from_unix_timestamp(1_767_225_600);
-            super::show(&mut message, &from, origin, time.unwrap());
+            let time = time.unwrap();
+            super::show(&mut message, &from, origin, time, missing, false);
             assert_eq!(text_of(&message.body), "Hi\n\nthere");
             message.body.lines().next().unwrap().to_string()
         };
@@ -141,7 +164,7 @@ mod tests {
             ("||A", "a*@b.com", Received, r"\|\|A <a\*@b.com>"),
         ] {
             assert_eq!(
-                show(name, address, origin, "none"),
+                show(name, address, origin, "none", 0),
                 format!("{expected} · 2026-01-01 00:00 UTC")
             );
         }
@@ -150,9 +173,13 @@ mod tests {
             (Unverified, "Unverified: al@b.com"),
         ] {
             assert_eq!(
-                show("Al", "al@b.com", origin, "fail"),
+                show("Al", "al@b.com", origin, "fail", 0),
                 format!("{expected} · 2026-01-01 00:00 UTC")
             );
         }
+        assert_eq!(
+            show("a@b.c", "al@b.com", Received, "pass", 2),
+            "al@b.com · 2026-01-01 00:00 UTC · 2 attachments are missing"
+        );
     }
 }

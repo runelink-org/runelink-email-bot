@@ -6,8 +6,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use mail_parser::{MessageParser, PartKind};
-use runelink_types::metadata::Metadata;
+use mail_parser::{MessageParser, MessagePart, PartKind};
+use runelink_types::{
+    asset::{
+        DEFAULT_CONTENT_TYPE, MAX_ASSET_NAME_BYTES, NewAsset, is_file_name,
+    },
+    metadata::Metadata,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -30,8 +35,13 @@ const MAX_HTML_TIME: Duration = Duration::from_secs(2);
 /// Enough to tell who an email is from and what it is about, while metadata
 /// stays far below its limit.
 const MAX_RECIPIENTS: usize = 50;
-const MAX_ATTACHMENTS: usize = 50;
+const MAX_LISTED_ATTACHMENTS: usize = 50;
 const MAX_NAME_CHARS: usize = 200;
+/// How many files of an email to read, which is more than a message can have
+/// since the host may not take some.
+const MAX_FILES: usize = 30;
+/// Longer ones, with their dot, don't say what kind of file it is.
+const MAX_FILE_ENDING_BYTES: usize = 16;
 /// These have to leave room for the text.
 pub const MAX_SENDER_CHARS: usize = 100;
 pub const MAX_ADDRESS_CHARS: usize = 254;
@@ -55,6 +65,12 @@ pub struct Email {
     pub from: Address,
     /// Its text as Markdown.
     pub body: String,
+    /// How many attachments are in what was read of it.
+    pub attachment_count: usize,
+    /// A hash of their content, unless only the start of the email was read.
+    attachments_hash: Option<[u8; 32]>,
+    /// Whether only its start was read, so that it may have more.
+    pub is_cut_off: bool,
     /// Shown by clients that know about emails.
     pub metadata: Metadata,
 }
@@ -87,6 +103,12 @@ pub struct Attachment {
     pub size: Option<usize>,
 }
 
+/// An attachment with its content.
+pub struct File {
+    pub asset: NewAsset,
+    pub content: Vec<u8>,
+}
+
 /// Something that is the same for each copy of an email in a mailbox, given its
 /// headers. The ID and sender aren't enough, since anyone who got an email can
 /// forge another with both. How it was delivered tells them apart. Without an
@@ -112,9 +134,10 @@ pub fn fingerprint(headers: &[u8], size: u32) -> [u8; 32] {
     hash(parts.iter().map(|part| &**part))
 }
 
-fn hash<'a>(parts: impl IntoIterator<Item = &'a str>) -> [u8; 32] {
+fn hash(parts: impl IntoIterator<Item = impl AsRef<[u8]>>) -> [u8; 32] {
     let mut hash = Sha256::new();
     for part in parts {
+        let part = part.as_ref();
         hash.update((part.len() as u64).to_le_bytes());
         hash.update(part);
     }
@@ -147,34 +170,14 @@ fn sender(message: &mail_parser::Message) -> Address {
 /// `authserv_id` names who may vouch for its sender.
 pub fn parse(raw: &[u8], is_cut_off: bool, authserv_id: Option<&str>) -> Email {
     let message = MessageParser::default().parse(raw).unwrap_or_default();
-    let mut attachments = message
-        .attachments()
-        .map(|part| {
-            let content_type = part.content_type().map_or(
-                "application/octet-stream".into(),
-                |ty| {
-                    let subtype = ty.subtype().unwrap_or("octet-stream");
-                    format!("{}/{subtype}", ty.ctype())
-                },
-            );
-            Attachment {
-                name: part.attachment_name().map(clean_name),
-                content_type: clean_name(&content_type),
-                size: Some(part.decoded_len()),
-            }
-        })
-        .collect::<Vec<_>>();
-    if is_cut_off && let Some(last) = attachments.last_mut() {
-        last.size = None;
-    }
+    let attachments = list_attachments(&message, is_cut_off);
     let subject = message
         .subject()
         .map(|subject| clean_line(subject, MAX_SUBJECT_CHARS))
         .filter(|subject| !subject.is_empty());
     let from = sender(&message);
 
-    let (body, is_body_cut_off) =
-        body(&message, is_cut_off && attachments.is_empty());
+    let (body, is_body_cut_off) = body(&message, is_cut_off);
 
     let ids = |list: Option<mail_parser::TextList>, nearest_first: bool| {
         let ids = list
@@ -237,16 +240,7 @@ pub fn parse(raw: &[u8], is_cut_off: bool, authserv_id: Option<&str>) -> Email {
     if let Some(date) = message.date() {
         email.insert("date".into(), json!(date.to_rfc3339()));
     }
-    if !attachments.is_empty() {
-        if attachments.len() > MAX_ATTACHMENTS {
-            email.insert("attachments_count".into(), json!(attachments.len()));
-        }
-        email.insert(
-            "attachments".into(),
-            json!(&attachments[..attachments.len().min(MAX_ATTACHMENTS)]),
-        );
-    }
-    if is_cut_off || is_body_cut_off {
+    if is_body_cut_off {
         email.insert("truncated".into(), json!(true));
     }
     if let Some(authserv_id) = authserv_id {
@@ -266,6 +260,35 @@ pub fn parse(raw: &[u8], is_cut_off: bool, authserv_id: Option<&str>) -> Email {
             result.unwrap_or_else(|| "unknown".into()).into(),
         );
     }
+    describe_attachments(&mut email, &attachments);
+    let attachments_hash = (!is_cut_off)
+        .then(|| hash(attached_parts(&message).map(|part| part.decoded())));
+    Email {
+        header_id,
+        references,
+        subject,
+        from,
+        body,
+        attachment_count: attachments.len(),
+        attachments_hash,
+        is_cut_off,
+        metadata: email,
+    }
+}
+
+/// List the attachments in an email's metadata, and keep that below its limit.
+fn describe_attachments(email: &mut Metadata, attachments: &[Attachment]) {
+    if attachments.len() > MAX_LISTED_ATTACHMENTS {
+        email.insert("attachments_count".into(), json!(attachments.len()));
+    }
+    if !attachments.is_empty() {
+        email.insert(
+            "attachments".into(),
+            json!(
+                &attachments[..attachments.len().min(MAX_LISTED_ATTACHMENTS)]
+            ),
+        );
+    }
     // Text can take several bytes a character
     if serde_json::to_vec(&email).map_or(0, |json| json.len())
         > MAX_METADATA_BYTES
@@ -279,13 +302,109 @@ pub fn parse(raw: &[u8], is_cut_off: bool, authserv_id: Option<&str>) -> Email {
         }
         email.insert("truncated".into(), json!(true));
     }
-    Email {
-        header_id,
-        references,
-        subject,
-        from,
-        body,
-        metadata: email,
+}
+
+/// The parts of an email that aren't its text, including those that some
+/// clients show in the middle of it.
+fn attached_parts<'a>(
+    message: &'a mail_parser::Message,
+) -> impl Iterator<Item = MessagePart<'a>> {
+    message.root().parts().filter(|part| {
+        part.is_attachment() || is_in_body(part) && !part.is_text()
+    })
+}
+
+fn is_in_body(part: &MessagePart) -> bool {
+    part.in_text_body() || part.in_html_body()
+}
+
+fn list_attachments(
+    message: &mail_parser::Message,
+    is_cut_off: bool,
+) -> Vec<Attachment> {
+    attached_parts(message)
+        .map(|part| Attachment {
+            name: part.attachment_name().map(clean_name),
+            content_type: clean_name(&content_type(&part)),
+            size: is_whole(&part, message, is_cut_off)
+                .then(|| part.decoded_len()),
+        })
+        .collect()
+}
+
+/// Whether a part doesn't go on after what was read of the email.
+fn is_whole(
+    part: &MessagePart,
+    message: &mail_parser::Message,
+    is_cut_off: bool,
+) -> bool {
+    !is_cut_off || (part.offset_end() as usize) < message.raw().len()
+}
+
+/// Read the attachments of an email that are there whole, up to `MAX_FILES`, with
+/// those that matter least last. `is_cut_off` says that `raw` is only its start.
+pub fn attachments(raw: &[u8], is_cut_off: bool) -> Vec<File> {
+    let message = MessageParser::default().parse(raw).unwrap_or_default();
+    let mut parts = attached_parts(&message)
+        .filter(|part| is_whole(part, &message, is_cut_off))
+        .collect::<Vec<_>>();
+    // Those in the text are mostly logos
+    parts.sort_by_key(|part| part.is_inline() || is_in_body(part));
+    parts.truncate(MAX_FILES);
+    let files = parts.iter().map(|part| {
+        let content = part.decoded().into_owned();
+        let content_type = content_type(part);
+        let mut asset = NewAsset {
+            name: file_name(part.attachment_name(), &content_type),
+            content_type,
+            size: content.len() as u64,
+        };
+        if asset.validate().is_err() {
+            asset.content_type = DEFAULT_CONTENT_TYPE.into();
+        }
+        File { asset, content }
+    });
+    files.collect()
+}
+
+/// What an attachment is, as its sender says.
+fn content_type(part: &MessagePart) -> String {
+    let content_type = part.content_type().and_then(|content_type| {
+        Some(format!(
+            "{}/{}",
+            content_type.ctype(),
+            content_type.subtype()?
+        ))
+    });
+    content_type
+        .unwrap_or_else(|| DEFAULT_CONTENT_TYPE.into())
+        .to_ascii_lowercase()
+}
+
+/// A name that hosts take for a file. If it is too long, it still ends with
+/// what kind of file it is.
+fn file_name(name: Option<&str>, content_type: &str) -> String {
+    let name = clean_line(name.unwrap_or_default(), usize::MAX)
+        .replace(['/', '\\'], "_");
+    let (stem, ending) = name
+        .rfind('.')
+        .filter(|dot| name.len() - dot <= MAX_FILE_ENDING_BYTES)
+        .map_or((&*name, ""), |dot| name.split_at(dot));
+    let end = stem.floor_char_boundary(MAX_ASSET_NAME_BYTES - ending.len());
+    let name = format!("{}{ending}", &stem[..end]);
+    if is_file_name(&name) {
+        return name;
+    }
+    match content_type.split_once('/') {
+        Some(("message", "rfc822")) => "email.eml".into(),
+        Some(("text", "calendar")) => "invite.ics".into(),
+        Some(("image", kind))
+            if kind.len() < MAX_FILE_ENDING_BYTES
+                && kind.chars().all(|c| c.is_ascii_alphanumeric()) =>
+        {
+            format!("image.{kind}")
+        }
+        _ => "attachment".into(),
     }
 }
 
@@ -306,7 +425,8 @@ fn body(message: &mail_parser::Message, is_cut_off: bool) -> (String, bool) {
     } = found;
     let mut end = text.len();
     if is_too_long(&text) {
-        let ends = text.char_indices().map(|(at, _)| at).collect::<Vec<_>>();
+        let ends = text.char_indices().map(|(at, _)| at);
+        let ends = ends.take(MAX_BODY_CHARS + 1).collect::<Vec<_>>();
         let fitting = ends.partition_point(|end| !is_too_long(&text[..*end]));
         end = ends[..fitting].last().copied().unwrap_or(0);
     } else if is_all && !is_cut_off {
@@ -591,18 +711,24 @@ fn without_prefix(subject: &str) -> Option<&str> {
         .then(|| rest.trim_start())
 }
 
-/// A hash of all that is kept of an email, except for what the provider added.
+/// Names an email by all that is kept of it, except for what the provider added.
 /// It is the same if the email arrived twice, such as directly and through a
-/// list, but not if a forgery changes anything that people see. Without an ID,
-/// only its `fingerprint` can tell.
-pub fn text_hash(email: &Email, fingerprint: &[u8; 32]) -> [u8; 32] {
+/// list, but not if a forgery changes anything that people see. Without a
+/// `Message-ID`, or if the email is too large to compare, only its `fingerprint`
+/// can tell.
+pub fn id(email: &Email, fingerprint: &[u8; 32]) -> String {
     if email.header_id.is_none() {
-        return *fingerprint;
+        return hex(fingerprint);
     }
     let mut metadata = email.metadata.clone();
     metadata.remove("dmarc");
     let references = json!(email.references).to_string();
-    hash([&*email.body, &references, &json!(metadata).to_string()])
+    hex(&hash([
+        email.body.as_bytes(),
+        references.as_bytes(),
+        json!(metadata).to_string().as_bytes(),
+        email.attachments_hash.as_ref().unwrap_or(fingerprint),
+    ]))
 }
 
 /// A subject without what replies change about it, to compare it.
@@ -723,12 +849,12 @@ mod tests {
     }
 
     #[test]
-    fn a_forged_copy_has_another_text_hash() {
+    fn a_forged_copy_has_another_id() {
         let hash = |headers: &str| {
             let raw = format!(
                 "From: me@a.com\nMessage-ID: <1@a>\n{headers}\nSee you"
             );
-            text_hash(&parse_text(&raw), &fingerprint(raw.as_bytes(), 1))
+            id(&parse_text(&raw), &fingerprint(raw.as_bytes(), 1))
         };
         let email = hash("To: Bo <bo@b.com>\n");
         assert_eq!(email, hash("Received: from a list\nTo: Bo <bo@b.com>\n"));
@@ -782,6 +908,99 @@ mod tests {
     }
 
     #[test]
+    fn attachments_are_read_with_those_in_the_text_last() {
+        let part = |headers: &str, content: &str| {
+            format!("--b\r\n{headers}\r\n\r\n{content}\r\n")
+        };
+        let raw = [
+            "From: a@b.c\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n",
+            &part("Content-Type: text/plain", "Look:"),
+            // As Apple's clients do it
+            &part(
+                "Content-Type: image/png\r\nContent-Disposition: inline\r\n\
+                 Content-Transfer-Encoding: base64",
+                "AAEC",
+            ),
+            &part("Content-Type: text/plain", "Nice?"),
+            &part(
+                "Content-Type: Text/CSV; charset=latin1\r\n\
+                 Content-Disposition: attachment; filename=\"../a/b.csv\"",
+                "\u{fc}",
+            ),
+            &part("Content-Type: message/rfc822", "Subject: x\r\n\r\nHi"),
+            "--b--\r\n",
+        ]
+        .concat();
+        let read = |is_cut_off| {
+            let files = attachments(raw.as_bytes(), is_cut_off);
+            let files = files.into_iter().map(|file| {
+                assert_eq!(file.asset.size, file.content.len() as u64);
+                file.asset.validate().unwrap();
+                (file.asset.name, file.asset.content_type, file.content)
+            });
+            files.collect::<Vec<_>>()
+        };
+        let file = |name: &str, content_type: &str, content: &[u8]| {
+            (name.into(), content_type.into(), content.to_vec())
+        };
+        let csv = file(".._a_b.csv", "text/csv", "\u{fc}".as_bytes());
+        let email =
+            file("email.eml", "message/rfc822", b"Subject: x\r\n\r\nHi");
+        let image = file("image.png", "image/png", &[0, 1, 2]);
+        assert_eq!(read(false), [csv, email, image]);
+        assert_eq!(read(true), read(false));
+        // It may go on
+        let end = raw.find("Hi\r\n").unwrap() + 2;
+        let start = &raw.as_bytes()[..end];
+        let files = attachments(start, true);
+        let names = files.iter().map(|file| &*file.asset.name);
+        assert_eq!(names.collect::<Vec<_>>(), [".._a_b.csv", "image.png"]);
+        let email = parse(start, true, None);
+        assert!(email.metadata["attachments"][2].get("size").is_none());
+        assert_eq!(email.metadata["truncated"], true);
+        // Another file with the same name and size
+        let id = |raw: &str, is_cut_off, fingerprint| {
+            let raw = format!("Message-ID: <a@b>\r\n{raw}");
+            id(&parse(raw.as_bytes(), is_cut_off, None), &[fingerprint; 32])
+        };
+        let other = raw.replace("AAEC", "AAED");
+        assert_eq!(id(&raw, false, 0), id(&raw, false, 1));
+        assert_ne!(id(&raw, false, 0), id(&other, false, 0));
+        // What wasn't read may be another file
+        assert_ne!(id(&raw, true, 0), id(&raw, true, 1));
+        let email = parse(raw.as_bytes(), false, None);
+        assert_eq!(
+            (&*email.body, email.attachment_count),
+            ("Look:\n\nNice?", 3)
+        );
+    }
+
+    #[test]
+    fn file_names_are_ones_that_hosts_take() {
+        let long = "é".repeat(300);
+        for (name, content_type, expected) in [
+            ("Résumé (1).pdf", "", "Résumé (1).pdf"),
+            ("C:\\a\\b.txt", "", "C:_a_b.txt"),
+            ("a\u{202e}gnp.exe\n", "", "agnp.exe"),
+            ("..", "image/png", "image.png"),
+            ("", "image/x-y", "attachment"),
+            ("", &format!("image/{long}").replace('é', "x"), "attachment"),
+            ("\u{0}", "text/calendar", "invite.ics"),
+            (
+                &format!("{long}.tar.gz"),
+                "",
+                &format!("{}.gz", "é".repeat(126)),
+            ),
+            (&format!("a.{long}"), "", &format!("a.{}", "é".repeat(126))),
+        ] {
+            let found = file_name(Some(name), content_type);
+            assert_eq!(found, expected, "{name}");
+            assert!(is_file_name(&found));
+        }
+        assert_eq!(file_name(None, "message/rfc822"), "email.eml");
+    }
+
+    #[test]
     fn text_that_cannot_be_stored_or_seen_is_dropped() {
         let email = parse_text(
             "From: \"a\u{202e}\0b\" <x@y.z>\nSubject: a\u{0}\u{200b}b\n\n\
@@ -822,10 +1041,13 @@ mod tests {
                 body: email.body,
                 reply_to: None,
                 metadata: None,
+                attachments: Vec::new(),
                 idempotency_key: None,
+                profile_id: None,
+                displayed_created_at: None,
             };
             let time = OffsetDateTime::UNIX_EPOCH;
-            show(&mut message, &email.from, origin, time);
+            show(&mut message, &email.from, origin, time, 100_000, true);
             assert!(message.body.chars().count() <= MAX_MESSAGE_CHARS);
         }
         let most = "😀".repeat(MAX_BODY_CHARS);

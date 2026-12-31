@@ -30,7 +30,7 @@ const MESSAGE_PAGE_LIMIT: u32 = 50;
 /// How many of a chain's last emails to look for a quote in.
 const QUOTABLE_EMAILS: usize = 50;
 
-/// Names an email by [`parse::text_hash`].
+/// See [`parse::id`].
 pub type EmailId = String;
 
 /// The parts of a message's `email` metadata that the bot needs to find the
@@ -400,8 +400,10 @@ pub async fn read_messages(
             ClientWsRequest::MessagesGetByTextChannel {
                 text_channel_ref: text_channel_ref.clone(),
                 page,
+                // Nobody waits for them here
+                allow_deferred_asset_urls: true,
             },
-            ClientWsReply::MessagesGetByTextChannel(page) => page
+            ClientWsReply::MessagesGetByTextChannel(page) => page.content
         )?;
         let is_last = !page.has_more_before || page.messages.is_empty();
         messages.extend(page.messages);

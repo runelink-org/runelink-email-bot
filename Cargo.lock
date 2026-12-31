@@ -1417,6 +1417,7 @@ dependencies = [
  "base64",
  "bytes",
  "futures-core",
+ "futures-util",
  "http",
  "http-body",
  "http-body-util",
@@ -1437,12 +1438,14 @@ dependencies = [
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "tower",
  "tower-http",
  "tower-service",
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wasm-streams",
  "web-sys",
 ]
 
@@ -1462,8 +1465,8 @@ dependencies = [
 
 [[package]]
 name = "runelink-client"
-version = "0.10.10"
-source = "git+https://github.com/runelink-org/runelink?rev=a64f550d4896df2c7804fca69d7dae0fee8d17a1#a64f550d4896df2c7804fca69d7dae0fee8d17a1"
+version = "0.10.12"
+source = "git+https://github.com/runelink-org/runelink?rev=36698508755176da8d0be08be7704874ae6ac326#36698508755176da8d0be08be7704874ae6ac326"
 dependencies = [
  "futures-util",
  "log",
@@ -1495,6 +1498,7 @@ dependencies = [
  "html5ever",
  "log",
  "mail-parser",
+ "reqwest",
  "runelink-client",
  "runelink-types",
  "serde",
@@ -1512,8 +1516,8 @@ dependencies = [
 
 [[package]]
 name = "runelink-types"
-version = "0.10.10"
-source = "git+https://github.com/runelink-org/runelink?rev=a64f550d4896df2c7804fca69d7dae0fee8d17a1#a64f550d4896df2c7804fca69d7dae0fee8d17a1"
+version = "0.10.12"
+source = "git+https://github.com/runelink-org/runelink?rev=36698508755176da8d0be08be7704874ae6ac326#36698508755176da8d0be08be7704874ae6ac326"
 dependencies = [
  "base64",
  "rand",
@@ -2085,6 +2089,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokio-util"
+version = "0.7.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e464cf451ba96ebfc6f9b6542f17ee8b8956e33f1e40d9690624e59d7a7f8a4b"
+dependencies = [
+ "bytes",
+ "futures-core",
+ "futures-sink",
+ "pin-project-lite",
+ "tokio",
+]
+
+[[package]]
 name = "toml"
 version = "1.2.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2339,6 +2356,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dade1fafdb9d96e4fe7a4797eab844745770c213fed7782d44f9315167bc87b4"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "wasm-streams"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d1ec4f6517c9e11ae630e200b2b65d193279042e28edd4a2cda233e46670bbb"
+dependencies = [
+ "futures-util",
+ "js-sys",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]
