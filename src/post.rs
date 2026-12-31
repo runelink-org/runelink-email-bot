@@ -2,7 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use runelink_client::ws::HostErrorKind;
@@ -12,6 +12,7 @@ use runelink_types::{
     NewServerThread, ServerChannel, ServerChannelRef, ServerChannelUpdate,
     ServerThread, ServerThreadId, ServerThreadRef, ServerThreadUpdate,
     ServerVisibility,
+    asset::{AssetId, MAX_ATTACHMENTS},
     metadata::{Metadata, validate_metadata},
 };
 use serde_json::{Value, json};
@@ -21,10 +22,10 @@ use time::OffsetDateTime;
 use crate::{
     config::MailboxConfig,
     host::{Host, HostError, HostResult, MAX_TITLE_CHARS, request},
-    imap::{Folder, FolderKind},
+    imap::{Connection, Folder, FolderKind, ImapError, RawEmail},
     index::{EmailId, HiddenQuote, Identity, Index, read_messages},
-    mailbox::Mailbox,
-    parse,
+    mailbox::{Error, Mailbox},
+    parse::{self, Email},
     sender::{self, Origin},
     sync::{Mail, Pending, Repeats},
 };
@@ -37,9 +38,9 @@ const MISSING_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 /// got from its own address.
 const SENT_DELAY: time::Duration = time::Duration::minutes(3);
 
-/// How many emails to post before looking again whether only members can read
-/// them.
-const BATCH: usize = 20;
+/// How long to go on posting before looking again whether only members can read
+/// it.
+const PRIVATE_FOR: Duration = Duration::from_secs(5);
 
 /// If at least this many emails, and more than one in `SUSPICIOUS_SHARE`, are
 /// missing, something else is more likely than that all of them were deleted.
@@ -56,6 +57,14 @@ pub struct PostState {
     /// The folders that its emails are in.
     labels: Vec<String>,
     unread: usize,
+}
+
+/// What a message gets of an email's attachments.
+#[derive(Default)]
+struct Uploads {
+    asset_ids: Vec<AssetId>,
+    /// The email after reading all of it, if that worked.
+    email: Option<Email>,
 }
 
 /// The bot's side of a mailbox, while it is signed in.
@@ -91,9 +100,10 @@ impl Forum {
     pub async fn post(
         &mut self,
         mail: &mut Mail,
+        connection: &mut Connection,
         folders: &[Folder],
         config: &MailboxConfig,
-    ) -> HostResult<()> {
+    ) -> Result<(), Error> {
         let locations = mail.locations();
         let mut emails = mail
             .pending
@@ -126,32 +136,74 @@ impl Forum {
             .collect::<Vec<_>>();
         emails.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
         let mut count = 0;
-        for (at, (_, id, origin)) in emails.into_iter().enumerate() {
-            if at % BATCH == 0 {
-                self.host.check_private(&config.server_ref).await?;
+        let mut checked_at = None::<Instant>;
+        for (_, id, origin) in emails {
+            let Some(pending) = mail.pending.get(&id) else {
+                continue;
+            };
+            let email = &pending.email;
+            let has_attachments =
+                email.attachment_count > 0 || email.is_cut_off;
+            if has_attachments && !mail.is_there(pending) {
+                mail.forget_places(&id);
+                continue;
             }
             let Some(pending) = mail.pending.get_mut(&id) else {
                 continue;
             };
             pending.tries.add();
-            if !pending.tries.is_due() {
+            let is_last_try = !pending.tries.is_due();
+            if is_last_try && has_attachments {
                 log::warn!(
                     "Posting the email of {} that arrived at {} failed several \
-                     times. If it fails again, it has to wait",
+                     times, so it is tried without its attachments. If it fails \
+                     again, it has to wait",
                     config.address,
                     pending.received_at
                 );
             }
-            match self.post_email(&id, pending, origin).await {
+            let uploads = if has_attachments && !is_last_try {
+                self.upload_attachments(connection, pending, config).await
+            } else {
+                Ok(Some(Uploads::default()))
+            };
+            let result = match uploads {
+                Ok(Some(uploads)) => {
+                    // Reading and uploading attachments may have taken a while
+                    if has_attachments
+                        || checked_at
+                            .is_none_or(|it| it.elapsed() > PRIVATE_FOR)
+                    {
+                        self.host.check_private(&config.server_ref).await?;
+                        checked_at = Some(Instant::now());
+                    }
+                    self.post_email(&id, pending, uploads, origin)
+                        .await
+                        .map_err(Error::from)
+                }
+                Ok(None) => {
+                    mail.forget_places(&id);
+                    continue;
+                }
+                Err(error) => Err(error),
+            };
+            match result {
                 Ok(()) => {
                     count += 1;
                     mail.pending.remove(&id);
                     mail.posted.entry(id).or_default().add();
                 }
+                Err(Error::Imap(error)) if error.is_refusal() => {
+                    log::warn!(
+                        "Can't read the attachments of an email of {}: {error}",
+                        config.address
+                    );
+                }
                 // One that can't be posted doesn't hold up the others
-                Err(error) if error.is_isolated() => {
-                    pending.is_refused =
-                        error.refusal() == Some(&HostErrorKind::BadRequest);
+                Err(Error::Host(error)) if error.is_isolated() => {
+                    // It may be about a file, and not the email
+                    pending.is_refused = (!has_attachments || is_last_try)
+                        && error.refusal() == Some(&HostErrorKind::BadRequest);
                     let next = if pending.is_refused {
                         "It is left out until the bot starts again"
                     } else {
@@ -173,14 +225,71 @@ impl Forum {
         Ok(())
     }
 
+    /// Read an email's attachments and upload them, unless it isn't there any
+    /// more. Those that the host doesn't take are left out.
+    async fn upload_attachments(
+        &self,
+        connection: &mut Connection,
+        pending: &Pending,
+        config: &MailboxConfig,
+    ) -> Result<Option<Uploads>, Error> {
+        let mut uploads = Uploads::default();
+        let Some(text_channel_ref) = self.channel.text_channel_ref() else {
+            return Ok(Some(uploads));
+        };
+        let raw = match &pending.place {
+            Some(place) => connection.whole_email(place).await?,
+            None => None,
+        };
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let authserv_id = config.authserv_id.clone();
+        // This takes a while for large ones, and a panic only fails this one
+        let read = tokio::task::spawn_blocking(move || {
+            let RawEmail {
+                raw: text,
+                is_cut_off,
+                ..
+            } = &raw;
+            let email = parse::parse(text, *is_cut_off, authserv_id.as_deref());
+            let files = parse::attachments(text, *is_cut_off);
+            (raw.start_hash(), email, files)
+        });
+        let (start_hash, email, files) = read
+            .await
+            .map_err(|_| ImapError::unreadable("reading it failed"))?;
+        if start_hash != pending.start_hash {
+            return Err(ImapError::unreadable("it is another one now").into());
+        }
+        for file in files {
+            if uploads.asset_ids.len() == MAX_ATTACHMENTS {
+                break;
+            }
+            match self.host.upload(&text_channel_ref, file).await {
+                Ok(asset_id) => uploads.asset_ids.push(asset_id),
+                Err(error) if error.is_file_refusal() => {
+                    log::warn!(
+                        "Left out an attachment of {}: {error}",
+                        self.mailbox.address
+                    );
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        uploads.email = Some(email);
+        Ok(Some(uploads))
+    }
+
     /// Post an email as a message of its chain's post, or as a new post.
     async fn post_email(
         &mut self,
         id: &EmailId,
         pending: &Pending,
+        uploads: Uploads,
         origin: Origin,
     ) -> HostResult<()> {
-        let email = &pending.email;
+        let email = uploads.email.as_ref().unwrap_or(&pending.email);
         let base_subject =
             parse::base_subject(email.subject.as_deref().unwrap_or_default());
         let chains = self.index.find_chains(&email.header_ids());
@@ -193,8 +302,13 @@ impl Forum {
         let chain = chains.iter().find(|chain| chain.is_about(&base_subject));
         let Some(chain) = chain else {
             let related = chains.first().map(|chain| chain.thread.id);
-            let message =
-                self.new_message(pending, &identity, origin, &email.body);
+            let message = self.new_message(
+                pending,
+                &uploads,
+                &identity,
+                origin,
+                &email.body,
+            );
             return self.create_post(id, pending, message, related).await;
         };
 
@@ -203,7 +317,8 @@ impl Forum {
         let thread_id = thread.id;
         let (ids, texts) = self.index.quotable_texts(thread_id);
         let body = &*email.body;
-        let mut message = self.new_message(pending, &identity, origin, body);
+        let mut message =
+            self.new_message(pending, &uploads, &identity, origin, body);
         if let Some((start, other)) = parse::known_quote(body, &texts)
             && let Some(of) = ids.get(other)
         {
@@ -212,7 +327,8 @@ impl Forum {
                 of: (*of).clone(),
                 text: quote.into(),
             });
-            let short = self.new_message(pending, &identity, origin, body);
+            let short =
+                self.new_message(pending, &uploads, &identity, origin, body);
             // It may be too much for the metadata
             if short
                 .metadata
@@ -324,6 +440,7 @@ impl Forum {
     fn new_message(
         &self,
         pending: &Pending,
+        uploads: &Uploads,
         identity: &Identity,
         origin: Origin,
         body: &str,
@@ -332,7 +449,8 @@ impl Forum {
             "" => "(no text)",
             body => body,
         };
-        let mut email = pending.email.metadata.clone();
+        let read = uploads.email.as_ref().unwrap_or(&pending.email);
+        let mut email = read.metadata.clone();
         if let Ok(Value::Object(identity)) = serde_json::to_value(identity) {
             email.extend(identity);
         }
@@ -348,13 +466,19 @@ impl Forum {
                 "email".to_string(),
                 Value::Object(email),
             )])),
+            attachments: uploads.asset_ids.clone(),
             idempotency_key: None,
+            // Its name and time are shown by `sender::show`
+            profile_id: None,
+            displayed_created_at: None,
         };
         sender::show(
             &mut message,
-            &pending.email.from,
+            &read.from,
             origin,
             pending.received_at,
+            read.attachment_count - uploads.asset_ids.len(),
+            read.is_cut_off,
         );
         message
     }
@@ -567,6 +691,7 @@ impl Forum {
                 message_update: MessageUpdate {
                     body: Some(body),
                     metadata: Some(Some(metadata)),
+                    attachments: None,
                     expected_updated_at: message.updated_at,
                 },
             },
@@ -735,8 +860,11 @@ impl Forum {
     ) -> HostResult<Message> {
         request!(
             self.host,
-            ClientWsRequest::MessagesGetById { message_ref },
-            ClientWsReply::MessagesGetById(message) => message
+            ClientWsRequest::MessagesGetById {
+                message_ref,
+                allow_deferred_asset_urls: true,
+            },
+            ClientWsReply::MessagesGetById(message) => message.content
         )
     }
 }

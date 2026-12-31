@@ -1,7 +1,7 @@
 //! Finds which emails a mailbox has, and in which folders.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
     time::{Duration, Instant},
 };
 
@@ -11,8 +11,8 @@ use time::{Date, OffsetDateTime};
 
 use crate::{
     imap::{
-        Connection, Folder, FolderKind, Headers, ImapError, ImapResult,
-        RawEmail,
+        Connection, EmailPlace, Folder, FolderKind, Headers, ImapError,
+        ImapResult, RawEmail,
     },
     index::{EmailId, Index},
     parse::{self, Email},
@@ -86,6 +86,10 @@ impl Repeats {
 /// An email that has no message yet.
 pub struct Pending {
     pub fingerprint: String,
+    /// Where the copy is that this was read from, unless it is gone.
+    pub place: Option<EmailPlace>,
+    /// See [`RawEmail::start_hash`].
+    pub start_hash: [u8; 32],
     pub received_at: OffsetDateTime,
     pub email: Email,
     /// Counted before each starts, since it may end with the connection. If that
@@ -259,8 +263,19 @@ impl Mail {
             for headers in headers {
                 let uid = headers.uid;
                 let place = place(folder, validity, uid);
+                let email_place = EmailPlace {
+                    folder: folder.name.clone(),
+                    uid_validity: validity,
+                    uid,
+                };
                 match self
-                    .identify(connection, headers, authserv_id, index)
+                    .identify(
+                        connection,
+                        headers,
+                        email_place,
+                        authserv_id,
+                        index,
+                    )
                     .await
                 {
                     Ok(id) => {
@@ -288,6 +303,7 @@ impl Mail {
         &mut self,
         connection: &mut Connection,
         headers: Headers,
+        place: EmailPlace,
         authserv_id: Option<&str>,
         index: &Index,
     ) -> ImapResult<EmailId> {
@@ -307,10 +323,12 @@ impl Mail {
         let Some(raw) = connection.email(&headers).await? else {
             return Err(Error::No("no text or time".into()).into());
         };
+        let start_hash = raw.start_hash();
         let RawEmail {
             received_at,
             raw,
             is_cut_off,
+            ..
         } = raw;
         let authserv_id = authserv_id.map(String::from);
         // Large emails take a while, and a panic only fails this one
@@ -318,17 +336,29 @@ impl Mail {
             parse::parse(&raw, is_cut_off, authserv_id.as_deref())
         })
         .await
-        .map_err(|error| ImapError::from(Error::No(error.to_string())))?;
-        let id = parse::hex(&parse::text_hash(&email, &fingerprint));
+        .map_err(|_| ImapError::unreadable("reading it failed"))?;
+        let id = parse::id(&email, &fingerprint);
         self.ids.insert(fingerprint_text.clone(), id.clone());
         if !index.emails.contains_key(&id) {
-            self.pending.entry(id.clone()).or_insert_with(|| Pending {
+            let mut pending = Pending {
                 fingerprint: fingerprint_text,
+                place: Some(place),
+                start_hash,
                 received_at,
                 email,
                 tries: Repeats::default(),
                 is_refused: false,
-            });
+            };
+            match self.pending.entry(id.clone()) {
+                Entry::Vacant(entry) => {
+                    entry.insert(pending);
+                }
+                Entry::Occupied(mut entry) if entry.get().place.is_none() => {
+                    pending.tries = std::mem::take(&mut entry.get_mut().tries);
+                    entry.insert(pending);
+                }
+                Entry::Occupied(_) => {}
+            }
         }
         Ok(id)
     }
@@ -345,6 +375,29 @@ impl Mail {
             copies.by_uid.retain(|_, copy| is_known(&copy.id));
         }
         self.pending.retain(|id, _| !index.emails.contains_key(id));
+    }
+
+    /// Whether the copy that a pending email was read from was still there at the
+    /// last sync.
+    pub fn is_there(&self, pending: &Pending) -> bool {
+        pending.place.as_ref().is_some_and(|place| {
+            self.folders.get(&place.folder).is_some_and(|copies| {
+                copies.uid_validity == place.uid_validity
+                    && copies.by_uid.contains_key(&place.uid)
+            })
+        })
+    }
+
+    /// Read a pending email again, from wherever it is, since the copy that it
+    /// was read from is gone.
+    pub fn forget_places(&mut self, id: &EmailId) {
+        self.ids.retain(|_, it| it != id);
+        if let Some(pending) = self.pending.get_mut(id) {
+            pending.place = None;
+        }
+        for copies in self.folders.values_mut() {
+            copies.by_uid.retain(|_, copy| copy.id != *id);
+        }
     }
 
     /// Where each email is.
