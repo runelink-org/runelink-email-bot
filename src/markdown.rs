@@ -1,27 +1,19 @@
 //! Keeps clients from reading the text of emails as Markdown, with which a
-//! sender could hide where a link leads or who an email is from. Runelink's is
-//! a small subset, where a backslash only escapes some characters, and not
-//! itself.
+//! sender could hide where a link leads. Runelink's is a small subset, where a
+//! backslash only escapes some characters, and not itself.
 
 /// Escape text to show as it is. Only its quotes and lists still look like some,
 /// which the bot writes as well.
 pub fn escape(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for line in text.split_inclusive('\n') {
-        escape_line(line, true, &mut escaped);
+        escape_line(line, &mut escaped);
     }
     escaped
 }
 
-/// Escape a name or an address, which starts a message.
-pub fn escape_name(name: &str) -> String {
-    let mut escaped = String::with_capacity(name.len());
-    escape_line(name, false, &mut escaped);
-    escaped
-}
-
-fn escape_line(line: &str, keep_blocks: bool, escaped: &mut String) {
-    let text = text_of_blocks(line, keep_blocks);
+fn escape_line(line: &str, escaped: &mut String) {
+    let text = text_of_blocks(line);
     let start = line.len() - text.len();
     let mut is_url = false;
     let mut before = ' ';
@@ -58,7 +50,7 @@ fn escape_line(line: &str, keep_blocks: bool, escaped: &mut String) {
 }
 
 /// The rest of a line after the marks of the quotes and lists it is in.
-fn text_of_blocks(line: &str, keep_blocks: bool) -> &str {
+fn text_of_blocks(line: &str) -> &str {
     let mut rest = line;
     loop {
         rest = rest.trim_start_matches([' ', '\t']);
@@ -67,10 +59,8 @@ fn text_of_blocks(line: &str, keep_blocks: bool) -> &str {
         let is_number = (1..=3).contains(&(rest.len() - after_number.len()));
         let inner = if is_number {
             after_number.strip_prefix(". ")
-        } else if keep_blocks {
-            rest.strip_prefix("> ").or_else(|| rest.strip_prefix("- "))
         } else {
-            None
+            rest.strip_prefix("> ").or_else(|| rest.strip_prefix("- "))
         };
         match inner {
             Some(inner) => rest = inner,
@@ -140,19 +130,6 @@ mod tests {
             ("awww. _b_", r"awww. \_b_"),
         ] {
             assert_eq!(escape(text), escaped, "{text}");
-        }
-    }
-
-    #[test]
-    fn names_start_nothing() {
-        for (name, escaped) in [
-            ("||A||", r"\|\|A\|\|"),
-            ("> A > b", r"\> A > b"),
-            ("- A", r"\- A"),
-            ("1. # A", r"1. \# A"),
-            ("Anna-Lena #1", "Anna-Lena #1"),
-        ] {
-            assert_eq!(escape_name(name), escaped);
         }
     }
 }

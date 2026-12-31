@@ -10,6 +10,7 @@ use runelink_types::{
     ServerChannel, ServerThread, ServerThreadId, ServerThreadPageQuery,
     TextChannelId, TextChannelRef, UserRef,
     metadata::Metadata,
+    profile::{Profile, ProfileId},
     thread::{ServerThreadSort, SortDirection},
 };
 use serde::{Deserialize, Serialize};
@@ -56,16 +57,13 @@ pub struct HiddenQuote {
     pub text: String,
 }
 
-/// The rest of what the bot reads from there, which [`parse`] and [`sender`]
-/// write.
+/// The rest of what the bot reads from there, which [`parse`] writes.
 #[derive(Deserialize)]
 struct Stored {
     #[serde(flatten)]
     identity: Identity,
     message_id: Option<String>,
     subject: Option<String>,
-    #[serde(with = "time::serde::rfc3339")]
-    received_at: OffsetDateTime,
 }
 
 /// A post for a chain of replies.
@@ -85,6 +83,7 @@ pub struct Posted {
     header_id: Option<String>,
     received_at: OffsetDateTime,
     pub hidden_quote: Option<HiddenQuote>,
+    profile: Option<Profile>,
     text: String,
 }
 
@@ -231,9 +230,12 @@ impl Index {
             message_ref: message.to_ref(),
             is_starter,
             header_id: stored.message_id,
-            received_at: stored.received_at,
+            received_at: message
+                .displayed_created_at
+                .unwrap_or(message.created_at),
             hidden_quote,
             text: sender::text_of(body).into(),
+            profile: message.profile.clone(),
         };
         self.emails.insert(id, posted);
         true
@@ -342,6 +344,16 @@ impl Index {
         let email = found.next().filter(|_| found.next().is_none())?;
         // The starter message is in the forum's text channel
         (!email.is_starter).then_some(email.message_ref.id)
+    }
+
+    /// The profile of a sender with a name, which a message still has. The host
+    /// deletes those that none has.
+    pub fn find_profile(&self, name: &str) -> Option<ProfileId> {
+        self.emails
+            .values()
+            .filter_map(|email| email.profile.as_ref())
+            .find(|profile| profile.display_name.as_deref() == Some(name))
+            .map(|profile| profile.id)
     }
 
     /// The texts of a post's last emails, with what they quote.
