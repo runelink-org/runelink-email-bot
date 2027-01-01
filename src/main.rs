@@ -12,6 +12,9 @@ mod index;
 mod login;
 mod mailbox;
 mod markdown;
+mod microsoft;
+#[cfg(test)]
+mod mock;
 mod parse;
 mod post;
 mod sender;
@@ -91,10 +94,18 @@ mod tests {
         };
         assert!(parses("a@b.c --imap-server b.c:993 --password-stdin"));
         assert!(parses("--server a@b.c --token-stdin"));
+        assert!(parses("a@b.c --microsoft --username d@b.c"));
         assert!(!parses("a@b.c --token-stdin"));
         assert!(!parses("--password-stdin"));
+        assert!(!parses("a@b.c --microsoft --password-stdin"));
+        assert!(!parses("a@b.c --microsoft --imap-server b.c"));
         // Flags of a mailbox and of the bot don't mix
-        for flag in ["--password-stdin", "--username a", "--imap-server b.c"] {
+        for flag in [
+            "--password-stdin",
+            "--username a",
+            "--imap-server b.c",
+            "--microsoft",
+        ] {
             assert!(!parses(&format!("--server a@b.c {flag}")));
         }
     }

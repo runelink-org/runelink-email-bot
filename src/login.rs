@@ -11,7 +11,8 @@ use crate::{
     },
     discovery::{self, MailServer},
     host::Host,
-    imap::Connection,
+    imap::{Connection, ImapError},
+    microsoft::{self, Microsoft, sign_in_command},
     settings::clean_address,
 };
 
@@ -37,6 +38,15 @@ pub struct LoginArgs {
     /// Read the password from the first line of stdin
     #[arg(long, requires = "address", conflicts_with_all = BOT_FLAGS)]
     password_stdin: bool,
+    /// Sign in at Microsoft in a browser, such as for an address at work or
+    /// school. Most are recognized without this
+    #[arg(
+        long,
+        requires = "address",
+        conflicts_with_all = ["imap_server", "password_stdin"],
+        conflicts_with_all = BOT_FLAGS
+    )]
+    microsoft: bool,
     /// The bot's server
     #[arg(long, value_name = "ID@HOST", conflicts_with = "address")]
     server: Option<String>,
@@ -124,21 +134,103 @@ async fn log_in_mailbox(args: &LoginArgs, address: &str) -> Result<(), String> {
     let credentials = Credentials::find()?;
     credentials.check()?;
     let server = args.mail_server(&address).await?;
+    if server.host.eq_ignore_ascii_case(microsoft::MAIL_SERVER) {
+        if args.password_stdin {
+            return Err(
+                "Microsoft takes no passwords from mail apps. Run this \
+                        again without `--password-stdin`"
+                    .into(),
+            );
+        }
+        let login = Login {
+            host: microsoft::MAIL_SERVER.into(),
+            port: DEFAULT_PORT,
+            username: server.username.trim().to_lowercase(),
+            password: None,
+            refresh_token: None,
+            insecure: false,
+        };
+        let microsoft = Microsoft::new()?;
+        return sign_in(&credentials, &microsoft, &address, login).await;
+    }
+    let password = args.ask_secret(
+        "Password, or app password",
+        "--password-stdin",
+        args.password_stdin,
+    )?;
     let login = Login {
         host: server.host,
         port: server.port,
         username: server.username,
-        password: args.ask_secret(
-            "Password, or app password",
-            "--password-stdin",
-            args.password_stdin,
-        )?,
+        password: Some(password.clone()),
+        refresh_token: None,
         insecure: false,
     };
     println!("Connecting to {}", login.host);
-    Connection::open(&login, false).await.map_err(not_saved)?;
+    Connection::open(&login, &password, false)
+        .await
+        .map_err(not_saved)?;
     credentials.save_mailbox(&address, login)?;
     println!("It works. Saved in {credentials}");
+    Ok(())
+}
+
+/// Have someone sign in to a mailbox at Microsoft. This asks nothing, so that
+/// an agent can run it and pass on what it prints.
+async fn sign_in(
+    credentials: &Credentials,
+    microsoft: &Microsoft,
+    address: &str,
+    mut login: Login,
+) -> Result<(), String> {
+    let code = microsoft.start_sign_in().await.map_err(not_saved)?;
+    println!(
+        "Sign in to the account of {} in any browser:\n\
+         URL: {}\n\
+         Code: {}\n\
+         Outlook.com accounts also need IMAP turned on, under Settings > Mail > \
+         Forwarding and IMAP\n\
+         If the page shows an error, stop this, and pass the error on. At work \
+         or school, the IT may have to allow it\n\
+         Waiting for the sign-in. The code works for {} minutes",
+        login.username,
+        code.verification_uri,
+        code.user_code,
+        code.expires_in / 60
+    );
+    let _ = io::stdout().flush();
+    let signed_in = microsoft.finish_sign_in(&code).await.map_err(not_saved)?;
+    let name = signed_in.username.to_lowercase();
+    let is_other = name != login.username;
+    let other_name = || {
+        format!(
+            "You signed in as {name}. If that is the wrong account, run this \
+             again and use {}. If it is another name of the right one, run {}",
+            login.username,
+            sign_in_command(address, &name)
+        )
+    };
+    // At work or school, people often sign in with another name than their
+    // address, and the mail server checks whether the mailbox is theirs. It
+    // isn't documented that it does so for personal accounts, so it may open
+    // theirs instead.
+    if is_other && signed_in.is_personal {
+        return Err(not_saved(other_name()));
+    }
+    login.refresh_token = Some(signed_in.refresh_token);
+    let opened = Connection::open(&login, &signed_in.access_token, false).await;
+    opened.map_err(|error| match error {
+        ImapError::Login(_) if is_other => {
+            not_saved(format!("{error}. {}", other_name()))
+        }
+        error => not_saved(error),
+    })?;
+    credentials.save_mailbox(address, login)?;
+    // Whoever passed on the code may have stopped reading, which isn't a failure
+    let _ = writeln!(
+        io::stdout(),
+        "Signed in as {name}. It works. Saved in {credentials}"
+    );
     Ok(())
 }
 
@@ -149,6 +241,9 @@ impl LoginArgs {
             port,
             username: self.username.clone().unwrap_or(address.into()),
         };
+        if self.microsoft {
+            return Ok(server(microsoft::MAIL_SERVER, DEFAULT_PORT));
+        }
         if let Some(name) = &self.imap_server {
             let (host, port) = split_port(name)?;
             return Ok(server(host, port));
@@ -181,9 +276,18 @@ impl LoginArgs {
     ) -> Result<Option<MailServer>, String> {
         println!("Looking for the mail server of {address}");
         let Some(mut server) = discovery::find(address).await else {
-            println!("Found nothing");
+            println!(
+                "Found nothing. If it is at Microsoft 365, run this again with \
+                 `--microsoft`"
+            );
             return Ok(None);
         };
+        if server.host == microsoft::MAIL_SERVER {
+            // No password goes there, and only Microsoft says who signed in
+            println!("It is at Microsoft 365");
+            server.username = self.username.clone().unwrap_or(address.into());
+            return Ok(Some(server));
+        }
         if let Some(username) = &self.username {
             server.username = username.clone();
         }
@@ -278,6 +382,7 @@ fn not_saved(error: impl std::fmt::Display) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mock;
 
     #[tokio::test]
     async fn flags_give_the_mail_server() {
@@ -296,6 +401,97 @@ mod tests {
             let server = args.mail_server("a@gmail.com").await.unwrap();
             assert_eq!((&*server.host, server.port), (host, port));
             assert_eq!(server.username, username);
+        }
+    }
+
+    /// Sign in with an answer to the second request for tokens.
+    async fn sign_in_with(
+        username: &str,
+        answer: (u16, String),
+        has_imap: bool,
+    ) -> Result<Login, String> {
+        let credentials = Credentials::for_test("sign-in");
+        let mut asked = 0;
+        let url = mock::token_server(move |request| {
+            asked += 1;
+            match asked {
+                1 => {
+                    assert!(request.starts_with("/devicecode "));
+                    mock::device_code()
+                }
+                2 => mock::refusal("authorization_pending", "AADSTS70016: x"),
+                _ => answer.clone(),
+            }
+        })
+        .await;
+        let microsoft = Microsoft::with("app".into(), url)?;
+        let login = Login {
+            host: "127.0.0.1".into(),
+            port: mock::mail_port(has_imap).await,
+            username: username.into(),
+            password: None,
+            refresh_token: None,
+            insecure: true,
+        };
+        let result = sign_in(&credentials, &microsoft, "a@b.c", login).await;
+        let saved = credentials.mailbox("a@b.c")?;
+        credentials.delete();
+        assert_eq!(result.is_ok(), saved.is_some());
+        result.map(|()| saved.unwrap())
+    }
+
+    #[tokio::test]
+    async fn only_logins_to_the_right_mailbox_are_saved() {
+        // The second is how some sign in at school
+        for name in ["A@b.c", "a1@b.c"] {
+            let tokens = mock::tokens(&name.to_lowercase(), 1);
+            let login = sign_in_with("a@b.c", tokens, true).await.unwrap();
+            let token = login.refresh_token.unwrap();
+            assert_eq!(token.expose(), "secret-refresh-1");
+            assert!(login.password.is_none());
+        }
+        let other = || mock::tokens("other@b.c", 1);
+        for (username, answer, has_imap, expected) in [
+            ("a@b.c", other(), true, "You signed in as other@b.c"),
+            ("a@b.c", other(), true, "--microsoft --username other@b.c"),
+            (
+                "a@b.c",
+                other(),
+                true,
+                "AUTHENTICATE failed. IMAP may be off",
+            ),
+            ("a@b.c", mock::tokens("a@b.c", 1), false, "IMAP may be off"),
+            (
+                "a@b.c",
+                // Only the mail server of an organization lets this one in
+                mock::tokens_of(microsoft::PERSONAL_TENANT, "a1@b.c", 1),
+                true,
+                "You signed in as a1@b.c",
+            ),
+            (
+                "a@b.c",
+                mock::refusal("authorization_declined", "AADSTS65004: x"),
+                true,
+                "AADSTS65004: x",
+            ),
+            (
+                "a@b.c",
+                mock::refusal("expired_token", "AADSTS70020: x"),
+                true,
+                "AADSTS70020: x",
+            ),
+            (
+                "a@b.c",
+                mock::refusal("access_denied", "AADSTS90094: x"),
+                true,
+                "AADSTS90094: x",
+            ),
+        ] {
+            let result = sign_in_with(username, answer, has_imap).await;
+            let error = result.unwrap_err();
+            assert!(error.contains(expected), "{error}");
+            assert!(error.ends_with("Nothing was saved"), "{error}");
+            assert!(!error.contains("secret-"), "{error}");
         }
     }
 }

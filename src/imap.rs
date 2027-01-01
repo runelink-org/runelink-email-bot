@@ -4,7 +4,7 @@
 use std::{collections::HashSet, fmt::Debug, sync::Arc, time::Duration};
 
 use async_imap::{
-    Client, Session,
+    Authenticator, Client, Session,
     error::Error,
     extensions::idle::IdleResponse,
     imap_proto::{
@@ -21,7 +21,11 @@ use tokio::{
 };
 use tokio_rustls::{TlsConnector, rustls};
 
-use crate::{credentials::Login, parse, settings::AccountSettings};
+use crate::{
+    credentials::{Login, Secret},
+    parse,
+    settings::AccountSettings,
+};
 
 /// How long the server may take over a command, or over a batch of emails.
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -187,55 +191,94 @@ async fn limited<T, E: Into<ImapError>>(
 }
 
 impl Connection {
-    /// `may_idle` says whether to ask the server to tell about new emails.
-    pub async fn open(login: &Login, may_idle: bool) -> ImapResult<Self> {
+    /// `secret` is the password, or an access token if the login has a refresh
+    /// token. `may_idle` says whether to ask the server to tell about new
+    /// emails.
+    pub async fn open(
+        login: &Login,
+        secret: &Secret,
+        may_idle: bool,
+    ) -> ImapResult<Self> {
         let stream = limited(TIMEOUT, connect(login)).await?;
-        let password = login.password.expose();
-        let mut connection =
-            Self::log_in(stream, &login.username, password).await?;
+        let mut connection = Self::log_in(stream, login, secret).await?;
         connection.can_idle &= may_idle;
         Ok(connection)
     }
 
     #[cfg(test)]
     pub async fn for_test(stream: tokio::io::DuplexStream) -> ImapResult<Self> {
-        Self::log_in(Box::new(stream), "me", "password").await
+        let secret = Secret::new("password".into());
+        let login = Login {
+            host: String::new(),
+            port: 0,
+            username: "me".into(),
+            password: Some(secret.clone()),
+            refresh_token: None,
+            insecure: true,
+        };
+        Self::log_in(Box::new(stream), &login, &secret).await
     }
 
     async fn log_in(
         stream: Box<dyn Stream>,
-        username: &str,
-        password: &str,
+        login: &Login,
+        secret: &Secret,
     ) -> ImapResult<Self> {
+        let has_oauth = login.refresh_token.is_some();
+        let (username, secret) = (&login.username, secret.expose());
         let mut client = Client::new(stream);
         limited(TIMEOUT, async {
             client.read_response().await?.ok_or(Error::ConnectionLost)
         })
         .await?;
         let mut session = limited(TIMEOUT, async {
-            client
-                .login(username, password)
-                .await
-                .map_err(|(error, _)| match error {
-                    // Some servers may repeat what they were sent
-                    error if has_secret(&error.to_string(), password) => {
-                        ImapError::Login("the server refused it".into())
-                    }
-                    Error::No(response) | Error::Bad(response) => {
-                        ImapError::Login(text_of(&response).into())
-                    }
-                    error => error.into(),
-                })
+            let session = if has_oauth {
+                let answer =
+                    format!("user={username}\x01auth=Bearer {secret}\x01\x01");
+                client.authenticate("XOAUTH2", XOAuth2(answer)).await
+            } else {
+                client.login(username, secret).await
+            };
+            session.map_err(|(error, _)| match error {
+                // Some servers may repeat what they were sent
+                error if has_secret(&error.to_string(), secret) => {
+                    ImapError::Login("the server refused it".into())
+                }
+                Error::No(response) | Error::Bad(response) => {
+                    let reason = text_of(&response);
+                    ImapError::Login(if has_oauth {
+                        imap_may_be_off(reason)
+                    } else {
+                        reason.into()
+                    })
+                }
+                error => error.into(),
+            })
         })
         .await?;
         let capabilities = limited(TIMEOUT, session.capabilities()).await?;
-        Ok(Self {
+        let mut connection = Self {
             can_idle: capabilities.has_str("IDLE"),
             has_special_use: capabilities.has_str("SPECIAL-USE")
                 && capabilities.has_str("LIST-EXTENDED"),
             has_checked_names: false,
             session,
-        })
+        };
+        if has_oauth {
+            // Microsoft may accept the token of a mailbox without IMAP, and only
+            // refuse what comes next
+            let command = "LIST \"\" INBOX".into();
+            connection
+                .run(TIMEOUT, command, |_| None::<()>)
+                .await
+                .map_err(|error| match error {
+                    ImapError::Imap(Error::No(reason) | Error::Bad(reason)) => {
+                        ImapError::Login(imap_may_be_off(&reason))
+                    }
+                    error => error,
+                })?;
+        }
+        Ok(connection)
     }
 
     /// The folders, without drafts, spam, and trash.
@@ -578,6 +621,27 @@ impl Connection {
     }
 }
 
+/// Microsoft doesn't say why it refuses a mailbox. This is the usual reason.
+fn imap_may_be_off(answer: &str) -> String {
+    format!(
+        "{}. IMAP may be off. Turn it on at Outlook.com under Settings > Mail > \
+         Forwarding and IMAP. For a work or school account, ask its IT",
+        answer.trim_end_matches('.')
+    )
+}
+
+/// What to answer when the server asks for an access token. It asks again to say
+/// what was wrong with it, and only refuses it after an empty answer.
+struct XOAuth2(String);
+
+impl Authenticator for XOAuth2 {
+    type Response = String;
+
+    fn process(&mut self, _challenge: &[u8]) -> String {
+        std::mem::take(&mut self.0)
+    }
+}
+
 async fn connect(login: &Login) -> ImapResult<Box<dyn Stream>> {
     let failed = |error: std::io::Error| ImapError::Connect(error.to_string());
     let stream = TcpStream::connect((&*login.host, login.port))
@@ -853,7 +917,7 @@ mod tests {
             }
             std::io::Result::Ok(())
         });
-        Connection::log_in(Box::new(ours), "me", "password").await
+        Connection::for_test(ours).await
     }
 
     async fn read_inbox(

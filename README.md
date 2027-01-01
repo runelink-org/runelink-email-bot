@@ -2,7 +2,7 @@
 
 A bot that posts the emails of your mailboxes in forums of a private [Runelink](https://github.com/runelink-org/runelink) server, where you and your agents can read them. It signs in to an existing host as a normal user, and needs no database or port of its own.
 
-> Status: **WIP**. This version only reads, and never changes your mailbox. It was tested with a local mail server, but not with a real provider yet. Not security-audited.
+> Status: **WIP**. This version only reads, and never changes your mailbox. It works with Gmail and Google Workspace. Signing in to Microsoft accounts works too, but reading their emails was only tested with a stand-in. Not security-audited.
 
 ## Set it up
 
@@ -12,11 +12,11 @@ A bot that posts the emails of your mailboxes in forums of a private [Runelink](
 4. Run `runelink-email-bot login`. It asks for the ID and host of the server, and for the token.
 5. Run `runelink-email-bot`. Let something such as systemd start it again if it stops. Stopping it at any time is safe.
 6. The bot creates the channels below. In `commands`, send `/add you@example.com`.
-7. On the bot's machine, run `runelink-email-bot login you@example.com`. It asks for the password, and saves it once it works. The bot then creates a forum for the account and posts its emails.
+7. On the bot's machine, run `runelink-email-bot login you@example.com`. It asks for the password, or has you [sign in with Microsoft](#microsoft-accounts), and saves the login once it works. The bot then creates a forum for the account and posts its emails.
 
 Only run one bot for each server and each mailbox.
 
-Gmail, Google Workspace, iCloud, Yahoo, and Fastmail need an app password, and the bot knows their mail servers. For other domains, it looks up what they say their mail server is, or whether Google receives their email, and shows you what it found before it asks for the password. If it finds nothing, or you say no, it asks for the server. Microsoft only allows OAuth, which isn't supported yet.
+Gmail, Google Workspace, iCloud, Yahoo, and Fastmail need an app password, and the bot knows their mail servers. For other domains, it looks up what they say their mail server is, or whether Google receives their email, and shows you what it found before it asks for the password. If it finds nothing, or you say no, it asks for the server.
 
 Scripts and agents use flags, with the token or password on stdin, so that it isn't in the command:
 
@@ -27,21 +27,38 @@ runelink-email-bot login you@example.com --password-stdin < password.txt
 
 Without a terminal, or with `--non-interactive`, `login` never asks. If it had to look up the mail server, it only says what it found. Check that, and run it again with `--imap-server`.
 
+### Microsoft accounts
+
+Outlook.com, Hotmail, Live, MSN, and Microsoft 365 take no passwords from mail apps. Instead, `login` prints an address and a code, and waits while you sign in there in any browser. Addresses at work or school are usually recognized by their domain. If yours isn't, add `--microsoft`. Microsoft then sends you to your organization's own sign-in, where you use the name that you have there.
+
+- **With an AI agent:** it can run `login` in the background, pass you the `URL` and `Code` lines, and go on once the command ends. If it was stopped or the code expired, run it again.
+- **Turn on IMAP first.** In Outlook.com, it is under Settings > Mail > Forwarding and IMAP, where you have to save it. At work or school, it is usually on, and only the IT can change it.
+- **Work or school often doesn't allow it at first.** Most organizations only let their IT approve apps that read email, and many block signing in with a code. Send the IT the error from Microsoft's page with its code, such as `AADSTS90094`, and the app's client ID. They have to approve its delegated permission `IMAP.AccessAsUser.All`, and allow the device code flow for you.
+- **Signing in again** is needed if the bot is off for about 90 days, or often after you change your password. The `status` document then says so.
+
+The bot comes with an app registration at Microsoft called "RuneLink Email Bridge", with the client ID `d1328d0f-6fb6-443a-b538-fc4810a112e2`. To use your own instead:
+
+1. Sign in to the [Microsoft Entra admin center](https://entra.microsoft.com). Microsoft only allows registrations in a directory, which a personal account gets by [signing up for Azure](https://azure.microsoft.com/pricing/purchase-options/azure-account).
+2. Under Entra ID > App registrations > New registration, enter a name, and select "Any Entra ID Tenant + Personal Microsoft accounts". It needs no redirect URI.
+3. Under Authentication, in the advanced settings, set "Allow public client flows" to Yes, and save.
+4. For work or school, go to API permissions > Add a permission > APIs my organization uses > Office 365 Exchange Online > Delegated permissions, and add `IMAP.AccessAsUser.All`. Otherwise an IT that approves the app doesn't approve that. New directories may not list it. You can still sign in then, unless your IT has to approve the app.
+5. Set the environment variable `RUNELINK_EMAIL_BOT_MICROSOFT_CLIENT_ID` to the "Application (client) ID" from the Overview page, both for `login` and for the bot itself. Logins only work with the app that they were made with.
+
 ## Use it
 
 The bot has these channels in its server, besides a category called `Mailboxes`, where it makes a forum for each account. You can rename and move all of them, but the bot puts forums of accounts back if they leave that category. They have the same order as the accounts in `settings`, and changing one changes the other. If they differ when the bot starts, the settings count.
 
 - **`settings`** is a document with the accounts as JSON, and nothing else. Admins can edit it, or use commands instead. The bot follows changes within seconds, and says in `commands` what changed, or why it can't use them. In that case, it goes on with the last settings that worked, and saves those in a document called `settings backup`, which goes away once the settings work again. Settings that only broke while the bot was off have no backup, so it waits until they are fixed.
-- **`status`** is a document that shows how syncing each account goes, such as whether it has a password yet, when it was last checked, and why it stopped.
+- **`status`** is a document that shows how syncing each account goes, such as whether it is logged in yet, when it was last checked, and why it stopped.
 - **`commands`** is a text channel where admins can send these:
 
 | Command | What it does |
 | --- | --- |
 | `/add <address>` | Post the emails of an account. |
-| `/remove <address>` | Stop that. What was posted stays until you delete it, and the password until you remove it from the bot's `credentials.toml`. |
+| `/remove <address>` | Stop that. What was posted stays until you delete it, and the login until you remove it from the bot's `credentials.toml`. |
 | `/set <address> <setting> <value>` | Change a setting of an account. Without a value, it is the default again. |
 | `/delete-missing <address> <count>` | Delete posted emails that are gone from the mailbox, if they are so many that the bot doesn't do so without asking. The `status` document has the exact command. |
-| `/reload` | Read the settings and passwords again, and connect to all accounts anew. |
+| `/reload` | Read the settings and logins again, and connect to all accounts anew. |
 | `/help [command]` | List the commands, or explain one. |
 
 The bot doesn't follow commands that were sent while it wasn't running or connected. It follows changes to the settings from that time without a message.
@@ -79,7 +96,7 @@ Each account has an `address` and these settings, which are all optional:
 Only the logins do, in `~/.config/runelink-email-bot/credentials.toml`, or the file that the environment variable `RUNELINK_EMAIL_BOT_CREDENTIALS` names. They are never in Runelink or the logs, and the bot refuses the file if every user of the machine can access it. The `login` commands write it:
 
 - **`bot`** has the bot's `host` and `token`, and the `server` it works in.
-- **`mailboxes`** has the mail server, `username`, and `password` of each address. Mail servers aren't in the settings, since an admin of the server could otherwise have your password sent to another one.
+- **`mailboxes`** has the mail server, `username`, and `password` of each address, or a `refresh_token` for Microsoft accounts, which the bot replaces about every hour. Mail servers aren't in the settings, since an admin of the server could otherwise have your password sent to another one.
 
 For tests, `insecure = true` in one of them connects to a host or mail server on the same machine without TLS.
 

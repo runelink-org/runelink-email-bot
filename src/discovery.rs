@@ -13,14 +13,20 @@ use futures_util::{StreamExt, stream};
 use reqwest::Client;
 use tokio_rustls::rustls::pki_types::ServerName;
 
-use crate::credentials::DEFAULT_PORT;
+use crate::{credentials::DEFAULT_PORT, microsoft};
 
 /// How long DNS may take, and then all files together. The system waits 5
 /// seconds for a DNS server before it asks the next one.
 const TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_FILE_BYTES: usize = 64 * 1024;
-/// Where domains at Google Workspace receive their email.
-const GOOGLE_DOMAINS: [&str; 2] = [".google.com", ".googlemail.com"];
+/// Where domains at Google Workspace, Microsoft 365, and Outlook.com receive
+/// their email, and the mail server for each.
+const PROVIDERS: [(&str, &str); 4] = [
+    (".google.com", "imap.gmail.com"),
+    (".googlemail.com", "imap.gmail.com"),
+    (".protection.outlook.com", microsoft::MAIL_SERVER),
+    (".mx.microsoft", microsoft::MAIL_SERVER),
+];
 
 /// Where to log in to a mailbox with TLS.
 #[derive(Debug, PartialEq)]
@@ -99,12 +105,12 @@ async fn from_dns(
     }
     let found = resolver.query((name, Rtype::MX)).await.ok()?;
     let mut records = found.answer().ok()?.limit_to::<Mx<_>>().flatten();
-    let is_google = records.any(|record| {
+    let server = records.find_map(|record| {
         let host = record.data().exchange().to_string().to_lowercase();
-        GOOGLE_DOMAINS.iter().any(|domain| host.ends_with(domain))
+        PROVIDERS.iter().find(|(domain, _)| host.ends_with(domain))
     });
-    is_google.then(|| MailServer {
-        host: "imap.gmail.com".into(),
+    server.map(|(_, host)| MailServer {
+        host: (*host).into(),
         port: DEFAULT_PORT,
         username: address.into(),
     })
@@ -348,6 +354,8 @@ mod tests {
         let other = "mx.example.com.";
         let google = "ASPMX.L.Google.com.";
         let at_google = || server("imap.gmail.com", 993, ADDRESS);
+        let microsoft = "example-com.mail.protection.Outlook.com.";
+        let at_microsoft = || server(microsoft::MAIL_SERVER, 993, ADDRESS);
         for (records, mx, expected) in [
             (
                 vec![b, no_port, a],
@@ -360,6 +368,9 @@ mod tests {
             (vec![], "notgoogle.com.", None),
             (vec![], google, at_google()),
             (vec![], "aspmx2.googlemail.com.", at_google()),
+            (vec![], "protection.outlook.com.example.com.", None),
+            (vec![], microsoft, at_microsoft()),
+            (vec![], "example-com.o-v1.mx.microsoft.", at_microsoft()),
         ] {
             let dns = dns(records, mx).await;
             let found = from_dns(dns, "example.com", ADDRESS);
