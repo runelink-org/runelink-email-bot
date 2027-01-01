@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use time::{Date, OffsetDateTime};
 
 use crate::{
+    control::mailboxes_category,
     credentials::{Account, Credentials, Login},
     host::{Host, HostError, request},
     imap::{Connection, FolderKind, ImapError},
@@ -334,6 +335,7 @@ impl Syncer {
         host: &Host,
     ) -> Result<(ServerChannel, Mailbox)> {
         let server = host.admin_server(&self.account.server).await?;
+        let category = mailboxes_category(&server.channels);
         let mut forums = Vec::new();
         for channel in server.channels {
             let metadata = channel.metadata.as_ref();
@@ -358,7 +360,7 @@ impl Syncer {
         }
         let (channel, mailbox) = match forums.into_iter().next() {
             Some(forum) => forum,
-            None => self.create_forum(host).await?,
+            None => self.create_forum(host, category).await?,
         };
         if mailbox.bot != host.bot {
             return Err(Error::Setup(format!(
@@ -374,6 +376,7 @@ impl Syncer {
     async fn create_forum(
         &self,
         host: &Host,
+        category: Option<ServerChannelId>,
     ) -> Result<(ServerChannel, Mailbox)> {
         let account = &self.config.account;
         let mailbox = Mailbox {
@@ -389,7 +392,7 @@ impl Syncer {
             title: mailbox.address.clone(),
             description: None,
             metadata: Some(Metadata::from_iter([email])),
-            parent_channel_id: None,
+            parent_channel_id: category,
         };
         let channel = request!(
             host,

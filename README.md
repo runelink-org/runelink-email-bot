@@ -20,7 +20,7 @@ Gmail, iCloud, Yahoo, and Fastmail need an app password, and the bot knows their
 
 ## Use it
 
-The bot has these channels in its server, besides a forum for each account. You can rename and move them.
+The bot has these channels in its server, besides a category called `Mailboxes`, where it makes a forum for each account. You can rename and move all of them.
 
 - **`settings`** is a document with the accounts as JSON. Admins can edit it, or use commands instead. The bot follows changes within seconds, and says in `commands` what changed, or why it can't use them. In that case, it goes on with the last settings that worked, and saves those in a document called `settings backup`, which goes away once the settings work again. Settings that only broke while the bot was off have no backup, so it waits until they are fixed.
 - **`status`** is a document that shows how syncing each account goes, such as whether it has a password yet, when it was last checked, and why it stopped.
