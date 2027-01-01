@@ -125,20 +125,11 @@ pub struct Mail {
     pub missing: HashMap<EmailId, Duration>,
     /// When the last sync started, unless something failed since.
     pub synced_at: Option<Instant>,
-    /// Whether someone said that a loss of many emails is right.
-    pub is_loss_confirmed: bool,
     /// Whether to read emails one by one, to find one that can't be read.
     is_careful: bool,
 }
 
 impl Mail {
-    pub fn new(is_loss_confirmed: bool) -> Self {
-        Self {
-            is_loss_confirmed,
-            ..Default::default()
-        }
-    }
-
     /// Find what changed in all folders since the last time, with new emails
     /// in `pending`. If this fails, nothing is taken for deleted.
     pub async fn sync(

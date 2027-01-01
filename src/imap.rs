@@ -21,7 +21,7 @@ use tokio::{
 };
 use tokio_rustls::{TlsConnector, rustls};
 
-use crate::config::{FolderNames, Login};
+use crate::{credentials::Login, settings::AccountSettings};
 
 /// How long the server may take over a command, or over a batch of emails.
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -170,7 +170,7 @@ pub struct Connection {
     can_idle: bool,
     /// Whether the server says what folders are for if it is asked to.
     has_special_use: bool,
-    /// Whether the folders in the config were looked for.
+    /// Whether the folders in the settings were looked for.
     has_checked_names: bool,
 }
 
@@ -210,6 +210,10 @@ impl Connection {
                 .login(username, password)
                 .await
                 .map_err(|(error, _)| match error {
+                    // Some servers may repeat what they were sent
+                    error if has_secret(&error.to_string(), password) => {
+                        ImapError::Login("the server refused it".into())
+                    }
                     Error::No(response) | Error::Bad(response) => {
                         ImapError::Login(text_of(&response).into())
                     }
@@ -230,7 +234,7 @@ impl Connection {
     /// The folders, without drafts, spam, and trash.
     pub async fn folders(
         &mut self,
-        names: &FolderNames,
+        account: &AccountSettings,
     ) -> ImapResult<Vec<Folder>> {
         let mut excluded = Vec::new();
         let mut command = String::from("LIST \"\" \"*\"");
@@ -252,11 +256,11 @@ impl Connection {
                     .as_deref()
                     .map(|delimiter| delimiter.replace("\\\\", "\\"));
                 let delimiter = delimiter.as_deref();
-                let kind = if names.excluded.contains(&title) {
+                let kind = if account.excluded.contains(&title) {
                     FolderKind::Excluded
-                } else if names.sent.as_ref() == Some(&title) {
+                } else if account.sent.as_ref() == Some(&title) {
                     FolderKind::Sent
-                } else if names.drafts.as_ref() == Some(&title) {
+                } else if account.drafts.as_ref() == Some(&title) {
                     FolderKind::Drafts
                 } else {
                     folder_kind(&title, delimiter, &list.name_attributes)
@@ -270,11 +274,11 @@ impl Connection {
             })
             .await?;
         if !std::mem::replace(&mut self.has_checked_names, true) {
-            let names = names
+            let names = account
                 .excluded
                 .iter()
-                .chain(&names.sent)
-                .chain(&names.drafts);
+                .chain(&account.sent)
+                .chain(&account.drafts);
             for name in names {
                 if !folders.iter().any(|folder| folder.title == *name) {
                     log::warn!("The mailbox has no folder `{name}`");
@@ -559,6 +563,12 @@ async fn connect(login: &Login) -> ImapResult<Box<dyn Stream>> {
     Ok(Box::new(stream))
 }
 
+/// Whether a text has a secret in it, however often it was escaped.
+fn has_secret(text: &str, secret: &str) -> bool {
+    let without_escaping = |text: &str| text.replace(['\\', '"'], "");
+    without_escaping(text).contains(&without_escaping(secret))
+}
+
 /// A folder's name as a part of a command.
 fn quoted(folder: &str) -> ImapResult<String> {
     if folder.contains(|c: char| c.is_control()) {
@@ -801,7 +811,9 @@ mod tests {
         answer: Option<&'static str>,
     ) -> ImapResult<usize> {
         let mut connection = log_in(word, answer).await?;
-        let folders = connection.folders(&FolderNames::default()).await?;
+        let folders = connection
+            .folders(&AccountSettings::new(String::new()))
+            .await?;
         let since = Date::from_calendar_date(2026, time::Month::May, 1);
         let state = connection.open_folder(&folders[0], since.unwrap()).await?;
         Ok(state.uids.len())
@@ -818,6 +830,20 @@ mod tests {
             let error = read_inbox(word, None).await.unwrap_err();
             assert!(!error.is_refusal(), "{word}: {error}");
         }
+    }
+
+    #[tokio::test]
+    async fn refused_passwords_are_not_shown() {
+        for (answer, is_shown) in [
+            ("NO app login needed", true),
+            ("NO bad LOGIN me password", false),
+        ] {
+            let error = log_in("LOGIN", Some(answer)).await.err().unwrap();
+            let error = error.to_string();
+            assert!(!error.contains("me password"), "{error}");
+            assert_eq!(error.contains("needed"), is_shown, "{error}");
+        }
+        assert!(has_secret(r#"LOGIN a "b\\\"c\\\\d""#, r#"b"c\d"#));
     }
 
     #[tokio::test(start_paused = true)]

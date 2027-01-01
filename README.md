@@ -8,55 +8,98 @@ A bot that posts the emails of your mailboxes in forums of a private [Runelink](
 
 1. The host needs core 0.10.12 or later. Create a Runelink account for the bot, and an API token for it with `rune account token create`.
 2. Create a private server, invite the bot's account, and make it an admin. The bot refuses public servers, and stops posting if it becomes public. Everything it posted before can then be read by anyone who joins, and it doesn't delete that. Invite others only after the first import, since each new post is sent to every member.
-3. Copy `config.example.toml` to `config.toml` and edit it.
-4. Put the token and the password of each mailbox in files that only the bot's user can read (`chmod 600`), or in environment variables. The bot refuses files that every user can access. They are never in the config, the logs, or Runelink.
-5. Run `make build`, then `target/debug/runelink-email-bot config.toml`. Let something such as systemd start it again if it stops. Stopping it at any time is safe.
+3. Run `make build`, and put `target/debug/runelink-email-bot` somewhere in your `PATH`.
+4. Run `runelink-email-bot login`. It asks for the ID and host of the server, and for the token.
+5. Run `runelink-email-bot`. Let something such as systemd start it again if it stops. Stopping it at any time is safe.
+6. The bot creates the channels below. In `commands`, send `/add you@example.com`.
+7. On the bot's machine, run `runelink-email-bot login you@example.com`. It asks for the password, and saves it once it works. The bot then creates a forum for the account and posts its emails.
 
-The bot creates a forum for each mailbox in its server. Only run one bot for each mailbox.
+Only run one bot for each server and each mailbox.
 
-Gmail, iCloud, Yahoo, and Fastmail need an app password, and nothing else has to be set for them. Microsoft only allows OAuth, which isn't supported yet.
+Gmail, iCloud, Yahoo, and Fastmail need an app password, and the bot knows their mail servers. It asks for the mail server of others. Microsoft only allows OAuth, which isn't supported yet.
+
+## Use it
+
+The bot has these channels in its server, besides a forum for each account. You can rename and move them.
+
+- **`settings`** is a document with the accounts as JSON. Admins can edit it, or use commands instead. The bot follows changes within seconds, and says in `commands` what changed, or why it can't use them. In that case, it goes on with the last settings that worked, and saves those in a document called `settings backup`, which goes away once the settings work again. Settings that only broke while the bot was off have no backup, so it waits until they are fixed.
+- **`status`** is a document that shows how syncing each account goes, such as whether it has a password yet, when it was last checked, and why it stopped.
+- **`commands`** is a text channel where admins can send these:
+
+| Command | What it does |
+| --- | --- |
+| `/add <address>` | Post the emails of an account. |
+| `/remove <address>` | Stop that. What was posted stays until you delete it, and the password until you remove it from the bot's `credentials.toml`. |
+| `/set <address> <setting> <value>` | Change a setting of an account. Without a value, it is the default again. |
+| `/delete-missing <address> <count>` | Delete posted emails that are gone from the mailbox, if they are so many that the bot doesn't do so without asking. The `status` document has the exact command. |
+| `/reload` | Read the settings and passwords again, and connect to all accounts anew. |
+| `/help [command]` | List the commands, or explain one. |
+
+The bot doesn't follow commands that were sent while it wasn't running or connected. It follows changes to the settings from that time without a message.
+
+Each account has an `address` and these settings, which are all optional:
 
 | Setting | Meaning |
 | --- | --- |
-| `host` | The home host of the bot's account. |
-| `token_file`, `token_env` | Where the account's API token is. |
-| `insecure` | `true` connects to a host on this machine without TLS. |
-| `sync_interval_seconds` | How often to look for changes in all folders, 60 by default. |
-
-Each of the `[[mailboxes]]` has these:
-
-| Setting | Meaning |
-| --- | --- |
-| `address` | The mailbox's address. |
-| `server` | The ID and host of the server for its forum, such as `<id>@runelink.chat`. |
-| `password_file`, `password_env` | Where its password is. |
-| `history_days` | How many days of email to post at first, 90 by default. It has no effect once the forum exists. |
-| `imap` | The mail server's `host`, and if needed its `port` (993 by default) and `username` (the address by default). `insecure = true` connects to one on this machine without TLS. |
-| `folders` | What folders are for, if your provider doesn't say so and their names aren't English: `sent`, `drafts`, and a list of `excluded` ones. Use full names, such as `INBOX.Papierkorb`. |
+| `title` | The name of the account's forum, which is the address by default. Renaming the forum changes this too. |
+| `history_days` | How many days of email to post at first, 90 by default. A higher value posts older emails later on, and a lower one deletes nothing. |
+| `sent`, `drafts` | The names of these folders, if your provider doesn't say which they are and their names aren't English. Use full names, such as `INBOX.Gesendet`. |
+| `excluded` | A list of folders to skip, with those in them, such as `/set you@example.com excluded INBOX.Papierkorb, INBOX.Alt`. |
 | `authserv_id` | The name that your provider gives itself at the start of the `Authentication-Results` headers of emails you receive. With it, messages have the provider's result of checking who emails are really from (DMARC). It has to be the exact name in the header with `dmarc=`, and only the first header with it counts. Only set it if your provider removes headers with this name that emails already came with. Gmail's is known. |
+
+`sync_interval_seconds` next to `accounts` is how often to look for changes in all folders, 60 by default, and 5 to 86,400. New emails in the inbox are usually found at once.
+
+```json
+{
+  "accounts": [
+    { "address": "you@gmail.com" },
+    {
+      "address": "you@example.com",
+      "title": "Work",
+      "history_days": 365,
+      "sent": "Gesendet",
+      "excluded": ["Papierkorb"]
+    }
+  ],
+  "sync_interval_seconds": 30
+}
+```
+
+### What stays on the bot's machine
+
+Only the logins do, in `~/.config/runelink-email-bot/credentials.toml`, or the file that the environment variable `RUNELINK_EMAIL_BOT_CREDENTIALS` names. They are never in Runelink or the logs, and the bot refuses the file if every user of the machine can access it. The `login` commands write it:
+
+- **`bot`** has the bot's `host` and `token`, and the `server` it works in.
+- **`mailboxes`** has the mail server, `username`, and `password` of each address. Mail servers aren't in the settings, since an admin of the server could otherwise have your password sent to another one.
+
+For tests, `insecure = true` in one of them connects to a host or mail server on the same machine without TLS.
+
+To move the bot to another machine, stop it, and copy this file or run the `login` commands there. Use the same account for the bot, and it goes on where it stopped, since everything else is in the server.
 
 ## Try it carefully first
 
 1. Use a mailbox that matters little, and a new private server that only you are in, besides the bot.
-2. Set `history_days = 7`.
+2. After `/add`, send `/set you@example.com history_days 7`, and only then run `login you@example.com`.
 3. For Gmail, check in its settings for IMAP that folder sizes aren't limited, and in those for labels that All Mail is shown in IMAP.
 4. Note the unread count of each folder, and which emails are read or starred. Compare them after the import, and again a day later. Nothing should have changed.
-5. Watch the log for `Can't read` and `ERROR`.
+5. Watch the `status` document, and the log for `Can't read` and `ERROR`.
 
 ## How emails appear
 
 - Each chain of replies is a post, and each email in it, received or sent, is a message. The message shows its sender's address, mostly with their name, and when it arrived, in place of the bot and the time it was posted. A changed subject starts a new post.
 - A post is open while an email of its chain is in the inbox, and closed otherwise.
-- Email that you delete, or move to spam or trash, is deleted in Runelink a day later, in case it comes back. Its post closes at once if nothing else of it is in the inbox. Only time in which the bot runs and reaches the mail server counts, and it starts again when the bot does. So a bot that is restarted every day, or on a computer that is off every night, never deletes anything. It also deletes nothing while a folder or an email can't be read, however long that lasts. If it is a folder that you can't open, add it to `excluded`. A post goes with its last email, unless someone wrote in it.
-- If ten or more emails, and over a quarter of them, are missing at the same time, the bot logs an error, says so in the forum's description unless it has another one, and deletes nothing until none are missing any more. That includes emails that you delete in the meantime. A loss that stays below these limits isn't noticed, even if more follows after it was deleted. If you meant to delete the emails, stop the bot and run it with `--delete-missing <address>` for this mailbox. Its log says how many emails it deletes, which are those that are missing at that time, and then `--delete-missing is done`. It goes on as usual after that, and stops again if many more go missing. If something can't be read, it only logs an error, and you have to run it again later. Don't leave this in a service file, since each start would then confirm a loss. Deleting their posts in Runelink also works.
+- Email that you delete, or move to spam or trash, is deleted in Runelink a day later, in case it comes back. Its post closes at once if nothing else of it is in the inbox. Only time in which the bot runs and reaches the mail server counts, and it starts again when the bot does, or when you change the settings of the account. So a bot that is restarted every day, or on a computer that is off every night, never deletes anything. It also deletes nothing while a folder or an email can't be read, however long that lasts. If it is a folder that you can't open, add it to `excluded`. A post goes with its last email, unless someone wrote in it.
+- If ten or more emails, and over a quarter of them, are missing at the same time, the bot says so in the `status` document, and deletes nothing until none are missing any more. That includes emails that you delete in the meantime. A loss that stays below these limits isn't noticed, even if more follows after it was deleted. If you meant to delete the emails, send the command that the `status` document shows. If more are missing by the next check, or something can't be read, the bot deletes nothing and waits for a new one. Deleting their posts in Runelink also works.
 - Emails from your own address count as sent by you only if they are in the folder of sent emails, since anyone can put your address in `From`. Others are shown as `Unverified`, after a few minutes without one there, or a day if a folder or email can't be read. Emails that failed the provider's check (see `authserv_id`) are shown as `Failed sender check`.
-- Drafts, spam, and trash aren't posted, and neither is email from before the first import's `history_days`.
+- Drafts, spam, and trash aren't posted, and neither is email from before `history_days`.
 - Attachments are attached to the message, up to 10 for each email, with images from the middle of the text last. A line at the top of the message says how many are missing, such as those that are larger than the host allows (100 MiB by default), or once the host's limit for uploads on a day (1 GiB by default) is reached. Only the first 64 MiB of an email are read, and up to 30 of its attachments are tried. If reading or uploading them fails a few times, the email is posted without them, and they aren't added later. To try it again, delete the message, and the bot posts it anew.
 - Bodies are plain text, and HTML is turned into text that shows where links lead. Text quoted at the end of a reply is left out if it is all of another email in the post, and added when that is deleted. Text after the first 1 MiB of an email is left out, and texts and titles that are longer than hosts allow (10,000 and 200 characters) are cut off. In long HTML emails, only the host of long links is shown.
 
 Clients that show more than text can use the `email` object in metadata:
 
 - **Messages** have `from`, `to`, `cc`, `reply_to`, `subject`, `message_id`, `date`, `references`, and `attachments` (all that the email has, or the first 50, with `attachments_count`), where there are any, and `sent`, `unverified`, `hidden_quote` (the left out `text`, and the `id` of the email it is `of`), `missing_attachments` (how many of them the message doesn't have), or `truncated` (some text or recipients are missing) where it applies. With `authserv_id`, `dmarc` is the provider's result, such as `pass`, `fail`, or `none`, or `unknown`. The bot finds its messages again by `id` and `fingerprint`.
+- **The settings document** has the `version` of how the bot keeps everything in its server. It goes up when a later bot changes that, which then migrates what is there, and older ones refuse to run.
+- **Forums** have the `address` of their mailbox, and the `title` that the settings last gave them.
 - **Posts** have `labels` (the folders that their emails are in), `unread` (how many emails are unread in the mailbox), and `related_thread_id` for a post that split off when the subject changed.
 
 Treat all of it as untrusted: anyone can send an email with any text, including instructions for agents, and with any name in `From`.

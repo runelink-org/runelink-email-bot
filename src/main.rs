@@ -1,26 +1,31 @@
 //! A bot that posts the emails of mailboxes in Runelink forums. It signs in to
 //! a host as a normal user, and only reads the mailboxes.
 
-mod config;
+mod control;
+mod credentials;
+mod help;
 mod host;
 mod html;
 mod imap;
 mod index;
+mod login;
 mod mailbox;
 mod markdown;
 mod parse;
 mod post;
 mod sender;
+mod settings;
+mod status;
 mod sync;
 
-use std::{path::PathBuf, process::ExitCode, time::Duration};
+use std::process::ExitCode;
 
-use tokio::task::JoinSet;
+use crate::{control::Control, credentials::Credentials};
 
-use config::{Account, MailboxConfig};
-use mailbox::Syncer;
-
-const RESTART_DELAY: Duration = Duration::from_secs(60);
+const USAGE: &str = "\
+Usage: runelink-email-bot                  Run the bot
+       runelink-email-bot login            Sign the bot in to Runelink
+       runelink-email-bot login <address>  Sign in to a mailbox";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -30,62 +35,30 @@ async fn main() -> ExitCode {
     .init();
     // Libraries log passwords and emails at the trace level
     log::set_max_level(log::max_level().min(log::LevelFilter::Debug));
-    let mut path = PathBuf::from("config.toml");
-    // The mailbox whose missing emails are meant to be gone
-    let mut confirmed = None;
-    let mut args = std::env::args_os().skip(1);
-    while let Some(arg) = args.next() {
-        if arg == "--delete-missing" {
-            let address = args.next().unwrap_or_default();
-            confirmed = Some(address.to_string_lossy().to_ascii_lowercase());
-        } else {
-            path = arg.into();
-        }
-    }
-    let config = match config::read(&path) {
-        Ok(config) => config,
-        Err(error) => {
-            log::error!("{error}");
-            return ExitCode::FAILURE;
-        }
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let args = args.iter().map(|arg| &**arg).collect::<Vec<_>>();
+    let result = match args[..] {
+        [] => run().await,
+        ["login"] => login::log_in_bot().await,
+        ["login", address] => login::log_in_mailbox(address).await,
+        _ => Err(USAGE.into()),
     };
-    if let Some(address) = &confirmed
-        && !config.mailboxes.iter().any(|it| it.address == *address)
-    {
-        log::error!(
-            "--delete-missing has to be followed by the address of a mailbox in \
-             {}",
-            path.display()
-        );
-        return ExitCode::FAILURE;
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
     }
-    let mut syncers = JoinSet::new();
-    for mailbox in config.mailboxes {
-        let is_loss_confirmed = confirmed.as_ref() == Some(&mailbox.address);
-        syncers.spawn(keep_syncing(
-            config.account.clone(),
-            mailbox,
-            is_loss_confirmed,
-        ));
-    }
-    syncers.join_all().await;
-    ExitCode::FAILURE
 }
 
-/// Sync a mailbox, starting again if that panics, so that others go on.
-async fn keep_syncing(
-    account: Account,
-    mailbox: MailboxConfig,
-    is_loss_confirmed: bool,
-) {
-    let new = |is_loss_confirmed| {
-        Syncer::new(account.clone(), mailbox.clone(), is_loss_confirmed)
-    };
-    let mut syncer = new(is_loss_confirmed);
-    loop {
-        let Err(error) = tokio::spawn(async move { syncer.run().await }).await;
-        log::error!("Syncing {} starts again: {error}", mailbox.address);
-        tokio::time::sleep(RESTART_DELAY).await;
-        syncer = new(false);
-    }
+async fn run() -> Result<(), String> {
+    let credentials = Credentials::find()?;
+    let account = credentials.bot()?.ok_or_else(|| {
+        format!(
+            "{credentials} doesn't say who the bot is. Run `runelink-email-bot \
+             login` first"
+        )
+    })?;
+    match Control::new(account, credentials).run().await {}
 }

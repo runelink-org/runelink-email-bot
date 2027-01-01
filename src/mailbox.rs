@@ -2,24 +2,28 @@
 
 use std::{
     convert::Infallible,
+    panic::AssertUnwindSafe,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
+use futures_util::FutureExt;
 use runelink_types::{
     ClientWsReply, ClientWsRequest, NewServerChannel, ServerChannel,
-    ServerChannelId, ServerChannelKind, ServerRole, ServerVisibility, UserRef,
-    metadata::Metadata,
+    ServerChannelId, ServerChannelKind, UserRef, metadata::Metadata,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use time::{Date, OffsetDateTime};
 
 use crate::{
-    config::{Account, MailboxConfig},
+    credentials::{Account, Credentials, Login},
     host::{Host, HostError, request},
     imap::{Connection, FolderKind, ImapError},
     index::Index,
     post::Forum,
+    settings::AccountSettings,
+    status::{Shared, State},
     sync::Mail,
 };
 
@@ -30,6 +34,9 @@ const MIN_RETRY_DELAY: Duration = Duration::from_secs(5);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 /// Trying a wrong password often can lock the account.
 const REFUSED_RETRY_DELAY: Duration = Duration::from_secs(300);
+/// How often to look for a new password while there is none, or a wrong one.
+const LOGIN_INTERVAL: Duration = Duration::from_secs(5);
+const RESTART_DELAY: Duration = Duration::from_secs(60);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -44,6 +51,49 @@ pub enum Error {
 
 type Result<T> = std::result::Result<T, Error>;
 
+/// A mailbox to sync.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MailboxConfig {
+    pub account: AccountSettings,
+    /// How often to look for changes in all folders.
+    pub sync_interval: Duration,
+}
+
+impl MailboxConfig {
+    pub fn address(&self) -> &str {
+        &self.account.address
+    }
+}
+
+/// Sync a mailbox, starting again if that panics.
+pub async fn keep_syncing(
+    account: Account,
+    credentials: Credentials,
+    config: MailboxConfig,
+    shared: Arc<Shared>,
+) {
+    loop {
+        let mut syncer = Syncer {
+            account: account.clone(),
+            credentials: credentials.clone(),
+            config: config.clone(),
+            shared: shared.clone(),
+            login: Ok(None),
+            forum_id: None,
+            mail: Mail::default(),
+            may_idle: true,
+            retry_delay: MIN_RETRY_DELAY,
+        };
+        let Err(_) = AssertUnwindSafe(syncer.run()).catch_unwind().await;
+        log::error!("Syncing {} starts again after a panic", config.address());
+        shared.set_state(State::Failed {
+            error: "something went wrong in the bot. Its log says more".into(),
+            retry_at: OffsetDateTime::now_utc() + RESTART_DELAY,
+        });
+        tokio::time::sleep(RESTART_DELAY).await;
+    }
+}
+
 /// What a forum's metadata says about its mailbox.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Mailbox {
@@ -51,9 +101,9 @@ pub struct Mailbox {
     /// The bot that posts in it, since another wouldn't know which emails are
     /// there.
     bot: UserRef,
-    /// Emails from before this day stay in the mailbox only. It is fixed, so
-    /// that emails don't leave the forum as they get older.
-    synced_since: Date,
+    /// Emails from before this day stay in the mailbox only. It never gets
+    /// later, so that emails don't leave the forum as they get older.
+    pub synced_since: Date,
     /// Whether so many emails went missing that nothing is deleted until all are
     /// back or someone confirms it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -78,15 +128,20 @@ impl Mailbox {
     pub fn hold_notice(&self) -> String {
         format!(
             "Nothing is deleted until all missing emails are back. If they are \
-             meant to be gone, run the bot once with --delete-missing {}",
+             meant to be gone, send the command that the status document has \
+             for {}",
             self.address
         )
     }
 }
 
-pub struct Syncer {
+struct Syncer {
     account: Account,
+    credentials: Credentials,
     config: MailboxConfig,
+    shared: Arc<Shared>,
+    /// What was last read from the credentials.
+    login: std::result::Result<Option<Login>, String>,
     /// Once it was found.
     forum_id: Option<ServerChannelId>,
     mail: Mail,
@@ -95,24 +150,7 @@ pub struct Syncer {
 }
 
 impl Syncer {
-    /// `is_loss_confirmed` says that emails may be deleted even if many of them
-    /// went missing.
-    pub fn new(
-        account: Account,
-        config: MailboxConfig,
-        is_loss_confirmed: bool,
-    ) -> Self {
-        Self {
-            account,
-            config,
-            forum_id: None,
-            mail: Mail::new(is_loss_confirmed),
-            may_idle: true,
-            retry_delay: MIN_RETRY_DELAY,
-        }
-    }
-
-    pub async fn run(&mut self) -> Infallible {
+    async fn run(&mut self) -> Infallible {
         loop {
             let Err(error) = self.run_signed_in().await;
             self.wait_after(&error).await;
@@ -122,34 +160,68 @@ impl Syncer {
     async fn wait_after(&mut self, error: &Error) {
         let delay = match error {
             Error::Setup(_)
-            | Error::Host(HostError::SignIn(_) | HostError::Public)
+            | Error::Host(
+                HostError::SignIn(_)
+                | HostError::Public
+                | HostError::NoAdmin { .. },
+            )
             | Error::Imap(ImapError::Login(_)) => REFUSED_RETRY_DELAY,
             _ => self.retry_delay,
         };
         log::warn!(
             "Syncing {} stopped and starts again in {} s: {error}",
-            self.config.address,
+            self.config.address(),
             delay.as_secs()
         );
-        tokio::time::sleep(delay).await;
+        self.shared.set_state(State::Failed {
+            error: error.to_string(),
+            retry_at: OffsetDateTime::now_utc() + delay,
+        });
+        // Someone may set another password meanwhile
+        let changed = async {
+            while self.read_login() == self.login {
+                tokio::time::sleep(LOGIN_INTERVAL).await;
+            }
+        };
+        let _ = tokio::time::timeout(delay, changed).await;
+        self.shared.set_state(State::Connecting);
         self.retry_delay = (self.retry_delay * 2).min(MAX_RETRY_DELAY);
+    }
+
+    fn read_login(&self) -> std::result::Result<Option<Login>, String> {
+        self.credentials.mailbox(self.config.address())
+    }
+
+    /// The login of the mailbox, once it has one.
+    async fn wait_for_login(&mut self) -> Result<Login> {
+        loop {
+            self.login = self.read_login();
+            if let Some(login) = self.login.clone().map_err(Error::Setup)? {
+                self.shared.set_state(State::Connecting);
+                return Ok(login);
+            }
+            self.shared.set_state(State::NoPassword);
+            tokio::time::sleep(LOGIN_INTERVAL).await;
+        }
     }
 
     /// Sync until the connection to the host ends. Whatever the bot missed
     /// until it signs in again is found by reading the forum and the mailbox
     /// again.
     async fn run_signed_in(&mut self) -> Result<Infallible> {
+        // Without one, there is nothing to create a forum for
+        self.wait_for_login().await?;
         let (host, mut lost) = Host::sign_in(&self.account).await?;
         let (channel, mailbox) = self.find_forum(&host).await?;
         let index = Index::load(&host, &channel).await?;
         log::info!(
             "Signed in as {} for {}, with {} emails in {} posts",
             host.bot,
-            self.config.address,
+            self.config.address(),
             index.emails.len(),
             index.chains.len()
         );
-        if mailbox.deletions_held && !self.mail.is_loss_confirmed {
+        if mailbox.deletions_held {
             log::error!("{}", mailbox.hold_notice());
         }
         self.mail.forget_unposted(&index);
@@ -158,7 +230,9 @@ impl Syncer {
             channel,
             index,
             mailbox,
+            shared: self.shared.clone(),
         };
+        forum.sync_since(self.config.account.synced_since()).await?;
         let sync = async {
             loop {
                 let Err(error) = self.sync_until_failure(&mut forum).await;
@@ -184,18 +258,19 @@ impl Syncer {
         &mut self,
         forum: &mut Forum,
     ) -> Result<Infallible> {
+        let login = self.wait_for_login().await?;
         let since = forum.mailbox.synced_since;
         let config = &self.config;
         let mail = &mut self.mail;
-        let authserv_id = config.authserv_id.as_deref();
+        let authserv_id = config.account.authserv_id();
         // Emails can't be missed while nobody looks
         mail.synced_at = None;
-        let mut connection =
-            Connection::open(&config.imap, self.may_idle).await?;
+        let mut connection = Connection::open(&login, self.may_idle).await?;
+        self.shared.set_state(State::Reading);
         let mut is_first = true;
         loop {
             let started = Instant::now();
-            let folders = connection.folders(&config.folders).await?;
+            let folders = connection.folders(&config.account).await?;
             // Without it, its emails would seem to be deleted
             let inbox = folders
                 .iter()
@@ -211,13 +286,15 @@ impl Syncer {
             )
             .await?;
             forum.post(mail, &mut connection, &folders, config).await?;
-            forum.delete_missing(mail).await?;
+            let confirmed = self.shared.status().confirmed.take();
+            forum.delete_missing(mail, confirmed).await?;
             forum.restore_quotes(mail).await?;
             forum.apply_updates(mail)?;
             forum.update_posts(mail, &folders).await?;
+            forum.show_status(mail);
             self.retry_delay = MIN_RETRY_DELAY;
             if std::mem::take(&mut is_first) {
-                log::info!("{} is in sync", config.address);
+                log::info!("{} is in sync", config.address());
             }
             // New emails are found in the inbox until all folders are due
             let next =
@@ -242,6 +319,7 @@ impl Syncer {
                 forum.post(mail, &mut connection, &folders, config).await?;
                 forum.apply_updates(mail)?;
                 forum.update_posts(mail, &folders).await?;
+                forum.show_status(mail);
             }
         }
     }
@@ -251,38 +329,14 @@ impl Syncer {
         &mut self,
         host: &Host,
     ) -> Result<(ServerChannel, Mailbox)> {
-        let server_ref = &self.config.server_ref;
-        let server = request!(
-            host,
-            ClientWsRequest::ServersGetWithChannels {
-                server_ref: server_ref.clone(),
-            },
-            ClientWsReply::ServersGetWithChannels(server) => server
-        )?;
-        if server.server.visibility != ServerVisibility::Private {
-            return Err(HostError::Public.into());
-        }
-        let member = request!(
-            host,
-            ClientWsRequest::MembershipsGetByUserAndServer {
-                server_ref: server_ref.clone(),
-                user_ref: host.bot.clone(),
-            },
-            ClientWsReply::MembershipsGetByUserAndServer(member) => member
-        )?;
-        if member.role != ServerRole::Admin {
-            return Err(Error::Setup(format!(
-                "{} has to be an admin of server {server_ref}",
-                host.bot
-            )));
-        }
+        let server = host.admin_server(&self.account.server).await?;
         let mut forums = Vec::new();
         for channel in server.channels {
             let metadata = channel.metadata.as_ref();
             if channel.is_forum()
                 && let Some(email) = metadata.and_then(|it| it.get("email"))
                 && let Some(mailbox) =
-                    Mailbox::read(email, &self.config.address)?
+                    Mailbox::read(email, self.config.address())?
             {
                 forums.push((channel, mailbox));
             }
@@ -292,8 +346,8 @@ impl Syncer {
             forums.retain(|(channel, _)| channel.id == id);
             if forums.is_empty() {
                 return Err(Error::Setup(
-                    "its forum was deleted. Restart the bot to post \
-                     everything in a new one"
+                    "its forum was deleted. Send /reload to post everything in \
+                     a new one"
                         .into(),
                 ));
             }
@@ -317,17 +371,18 @@ impl Syncer {
         &self,
         host: &Host,
     ) -> Result<(ServerChannel, Mailbox)> {
-        let history = time::Duration::days(self.config.history_days.into());
+        let account = &self.config.account;
         let mailbox = Mailbox {
-            address: self.config.address.clone(),
+            address: account.address.clone(),
             bot: host.bot.clone(),
-            synced_since: (OffsetDateTime::now_utc() - history).date(),
+            synced_since: account.synced_since(),
             deletions_held: false,
         };
         let email = ("email".to_string(), json!(mailbox));
         let new_channel = NewServerChannel {
             kind: ServerChannelKind::Forum,
-            title: self.config.address.clone(),
+            // The settings may have another one, which follows
+            title: mailbox.address.clone(),
             description: None,
             metadata: Some(Metadata::from_iter([email])),
             parent_channel_id: None,
@@ -335,12 +390,12 @@ impl Syncer {
         let channel = request!(
             host,
             ClientWsRequest::ChannelsCreate {
-                server_ref: self.config.server_ref.clone(),
+                server_ref: self.account.server.clone(),
                 new_channel,
             },
             ClientWsReply::ChannelsCreate(channel) => channel
         )?;
-        log::info!("Created a forum for {}", self.config.address);
+        log::info!("Created a forum for {}", self.config.address());
         Ok((channel, mailbox))
     }
 }
