@@ -2,6 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -19,16 +20,16 @@ use runelink_types::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use time::OffsetDateTime;
+use time::{Date, OffsetDateTime};
 
 use crate::{
-    config::MailboxConfig,
     host::{Host, HostError, HostResult, MAX_TITLE_CHARS, request},
     imap::{Connection, Folder, FolderKind, ImapError, RawEmail},
     index::{EmailId, HiddenQuote, Identity, Index, read_messages},
-    mailbox::{Error, Mailbox},
+    mailbox::{Error, Mailbox, MailboxConfig},
     parse::{self, Email},
     sender::{self, Origin},
+    status::{Shared, State},
     sync::{Mail, Pending, Repeats},
 };
 
@@ -75,9 +76,31 @@ pub struct Forum {
     pub channel: ServerChannel,
     pub index: Index,
     pub mailbox: Mailbox,
+    pub shared: Arc<Shared>,
 }
 
 impl Forum {
+    /// Sync emails since a day too, unless earlier ones already are.
+    pub async fn sync_since(&mut self, since: Date) -> HostResult<()> {
+        if since >= self.mailbox.synced_since {
+            return Ok(());
+        }
+        self.mailbox.synced_since = since;
+        self.save_mailbox().await
+    }
+
+    /// Show that the mailbox was just checked.
+    pub fn show_status(&self, mail: &Mail) {
+        let mut status = self.shared.status();
+        status.state = State::InSync;
+        status.checked_at = Some(OffsetDateTime::now_utc());
+        status.emails = self.index.emails.len();
+        status.posts = self.index.chains.len();
+        status.waiting = mail.pending.len();
+        status.has_unreadable = mail.has_unreadable();
+        status.held = self.mailbox.deletions_held.then_some(mail.missing.len());
+    }
+
     /// Follow what others did in the forum since the last time. The mailbox
     /// decides which emails there are, so those that lost their message are
     /// posted again.
@@ -123,7 +146,7 @@ impl Forum {
                 });
                 let origin = if is_sent {
                     Origin::Sent
-                } else if pending.email.from.address == config.address {
+                } else if pending.email.from.address == config.address() {
                     Origin::Unverified
                 } else {
                     Origin::Received
@@ -139,7 +162,9 @@ impl Forum {
         emails.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
         let mut count = 0;
         let mut checked_at = None::<Instant>;
-        for (_, id, origin) in emails {
+        let all = emails.len();
+        for (done, (_, id, origin)) in emails.into_iter().enumerate() {
+            self.shared.set_state(State::Posting { left: all - done });
             let Some(pending) = mail.pending.get(&id) else {
                 continue;
             };
@@ -160,7 +185,7 @@ impl Forum {
                     "Posting the email of {} that arrived at {} failed several \
                      times, so it is tried without its attachments. If it fails \
                      again, it has to wait",
-                    config.address,
+                    config.address(),
                     pending.received_at
                 );
             }
@@ -176,7 +201,9 @@ impl Forum {
                         || checked_at
                             .is_none_or(|it| it.elapsed() > PRIVATE_FOR)
                     {
-                        self.host.check_private(&config.server_ref).await?;
+                        self.host
+                            .check_private(&self.channel.server_ref())
+                            .await?;
                         checked_at = Some(Instant::now());
                     }
                     self.post_email(&id, pending, uploads, origin)
@@ -198,7 +225,7 @@ impl Forum {
                 Err(Error::Imap(error)) if error.is_refusal() => {
                     log::warn!(
                         "Can't read the attachments of an email of {}: {error}",
-                        config.address
+                        config.address()
                     );
                 }
                 // One that can't be posted doesn't hold up the others
@@ -215,7 +242,7 @@ impl Forum {
                     log::error!(
                         "Failed to post the email of {} that arrived at {}: \
                          {error}. {next}",
-                        config.address,
+                        config.address(),
                         pending.received_at
                     );
                 }
@@ -223,7 +250,7 @@ impl Forum {
             }
         }
         if count > 0 {
-            log::info!("Posted new emails of {}: {count}", config.address);
+            log::info!("Posted new emails of {}: {count}", config.address());
         }
         Ok(())
     }
@@ -247,7 +274,7 @@ impl Forum {
         let Some(raw) = raw else {
             return Ok(None);
         };
-        let authserv_id = config.authserv_id.clone();
+        let authserv_id = config.account.authserv_id().map(String::from);
         // This takes a while for large ones, and a panic only fails this one
         let read = tokio::task::spawn_blocking(move || {
             let RawEmail {
@@ -533,15 +560,15 @@ impl Forum {
     /// Delete the messages of emails that were deleted, and the posts that
     /// nothing is left of. Only right after all folders were synced, since an
     /// email may have moved.
-    pub async fn delete_missing(&mut self, mail: &mut Mail) -> HostResult<()> {
+    ///
+    /// `confirmed` is how many emails someone said to delete although they are
+    /// many. If more are missing by now, that isn't what they meant.
+    pub async fn delete_missing(
+        &mut self,
+        mail: &mut Mail,
+        confirmed: Option<usize>,
+    ) -> HostResult<()> {
         if mail.missing.is_empty() {
-            if mail.is_loss_confirmed || self.mailbox.deletions_held {
-                log::info!(
-                    "No emails are missing from {}",
-                    self.mailbox.address
-                );
-            }
-            mail.is_loss_confirmed = false;
             return self.hold_deletions(false).await;
         }
         // Others may only be moving to a folder that was already checked
@@ -550,16 +577,15 @@ impl Forum {
             return Ok(());
         }
         let has_unreadable = mail.has_unreadable();
-        // Only for those that are missing now
-        let is_confirmed = std::mem::take(&mut mail.is_loss_confirmed);
-        if is_confirmed && has_unreadable {
+        let is_confirmed = !has_unreadable
+            && confirmed.is_some_and(|count| mail.missing.len() <= count);
+        if confirmed.is_some() && !is_confirmed {
             log::error!(
-                "--delete-missing did nothing, since something in {} can't be \
-                 read",
+                "/delete-missing did nothing, since more emails are missing \
+                 from {} by now, or something in it can't be read",
                 self.mailbox.address
             );
         }
-        let is_confirmed = is_confirmed && !has_unreadable;
         let known = self.index.emails.len();
         let is_held = self.mailbox.deletions_held;
         if !is_confirmed && must_hold(is_held, lost, known) {
@@ -600,21 +626,22 @@ impl Forum {
                 result => result?,
             }
         }
-        if is_confirmed {
-            log::info!("--delete-missing is done");
-        }
         Ok(())
     }
 
     /// Remember whether too many emails are missing to delete any. The forum's
-    /// metadata has it, so that it outlasts the bot, and its description says
-    /// so unless it has another one.
+    /// metadata has it, so that it outlasts the bot.
     async fn hold_deletions(&mut self, is_held: bool) -> HostResult<()> {
         let before =
             std::mem::replace(&mut self.mailbox.deletions_held, is_held);
         if before == is_held {
             return Ok(());
         }
+        self.save_mailbox().await
+    }
+
+    /// Save what the forum's metadata says about the mailbox.
+    async fn save_mailbox(&self) -> HostResult<()> {
         let channel = request!(
             self.host,
             ClientWsRequest::ChannelsGetById {
@@ -623,13 +650,14 @@ impl Forum {
             ClientWsReply::ChannelsGetById(channel) => channel
         )?;
         let mut metadata = channel.metadata.unwrap_or_default();
-        metadata.insert("email".into(), json!(self.mailbox));
-        let notice = self.mailbox.hold_notice();
-        let description = match channel.description {
-            None if is_held => Some(Some(notice)),
-            Some(it) if !is_held && it == notice => Some(None),
-            _ => None,
-        };
+        let mut email = json!(self.mailbox);
+        // Only the settings decide on this
+        if let Some(title) =
+            metadata.get("email").and_then(|it| it.get("title"))
+        {
+            email["title"] = title.clone();
+        }
+        metadata.insert("email".into(), email);
         request!(
             self.host,
             ClientWsRequest::ChannelsUpdate {
@@ -637,7 +665,7 @@ impl Forum {
                 channel_update: ServerChannelUpdate {
                     expected_updated_at: channel.updated_at,
                     title: None,
-                    description,
+                    description: None,
                     metadata: Some(Some(metadata)),
                 },
             },

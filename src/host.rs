@@ -11,13 +11,13 @@ use runelink_client::{
 };
 use runelink_types::{
     AuthTokenAccessRequest, ClientWsConnectionState, ClientWsReply,
-    ClientWsRequest, ClientWsUpdate, ServerRef, ServerVisibility,
-    TextChannelRef, UserRef,
+    ClientWsRequest, ClientWsUpdate, ServerRef, ServerRole, ServerVisibility,
+    ServerWithChannels, TextChannelRef, UserRef,
     asset::{AssetId, AssetRef},
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::{config::Account, parse::File};
+use crate::{credentials::Account, parse::File};
 
 /// How long the host may take to connect or reply.
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -58,6 +58,8 @@ pub enum HostError {
          ones. Make it private first"
     )]
     Public,
+    #[error("{bot} has to be an admin of server {server_ref}")]
+    NoAdmin { bot: UserRef, server_ref: ServerRef },
     #[error("couldn't send a file: {}", without_content(.0))]
     File(HttpError),
     #[error("the host wants files to be sent without encryption")]
@@ -227,9 +229,60 @@ impl Host {
         }
     }
 
+    /// A server with its channels. Fails unless it is private and the bot is
+    /// one of its admins.
+    pub async fn admin_server(
+        &self,
+        server_ref: &ServerRef,
+    ) -> HostResult<ServerWithChannels> {
+        let server = request!(
+            self,
+            ClientWsRequest::ServersGetWithChannels {
+                server_ref: server_ref.clone(),
+            },
+            ClientWsReply::ServersGetWithChannels(server) => server
+        )?;
+        if server.server.visibility != ServerVisibility::Private {
+            return Err(HostError::Public);
+        }
+        let role = self.role(server_ref, self.bot.clone()).await?;
+        if role != ServerRole::Admin {
+            return Err(HostError::NoAdmin {
+                bot: self.bot.clone(),
+                server_ref: server_ref.clone(),
+            });
+        }
+        Ok(server)
+    }
+
+    /// The role of a member of a server.
+    pub async fn role(
+        &self,
+        server_ref: &ServerRef,
+        user_ref: UserRef,
+    ) -> HostResult<ServerRole> {
+        request!(
+            self,
+            ClientWsRequest::MembershipsGetByUserAndServer {
+                server_ref: server_ref.clone(),
+                user_ref,
+            },
+            ClientWsReply::MembershipsGetByUserAndServer(member) => member.role
+        )
+    }
+
     /// The next update that already arrived.
     pub fn next_update(&mut self) -> Option<ClientWsUpdate> {
         self.updates.try_recv().ok()
+    }
+
+    /// The next update, once there is one. Use [`Lost`] to tell when there
+    /// won't be any more.
+    pub async fn wait_for_update(&mut self) -> ClientWsUpdate {
+        match self.updates.recv().await {
+            Some(update) => update,
+            None => std::future::pending().await,
+        }
     }
 }
 
