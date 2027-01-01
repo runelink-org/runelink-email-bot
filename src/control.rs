@@ -151,7 +151,12 @@ impl Control {
                 self.check_version(channel).await?;
                 channel.to_ref()
             }
-            None => self.create_document(host, SETTINGS, None).await?,
+            None => {
+                let about = "The accounts that the email bot posts emails of. \
+                             Everyone here can read this, so never put a \
+                             password in it";
+                self.create_document(host, SETTINGS, Some(about)).await?
+            }
         };
         let status = match find(STATUS) {
             Some(channel) => channel.to_ref(),
@@ -663,16 +668,17 @@ impl Control {
         change: impl FnOnce(&mut Settings) -> Result<(), String>,
     ) -> Result<Result<String, String>, Error> {
         let document = get_document(host, &channels.settings).await?;
-        let mut body = document.body.clone();
-        let changed = Settings::read(&body).and_then(|mut settings| {
-            change(&mut settings)?;
-            settings.write(&mut body)?;
-            // Such as a name that isn't one
-            Settings::read(&body)
-        });
-        if let Err(problem) = changed {
-            return Ok(Err(problem));
-        }
+        let changed =
+            Settings::read(&document.body).and_then(|mut settings| {
+                change(&mut settings)?;
+                let body = settings.document();
+                // Such as a name that isn't one
+                Settings::read(&body).map(|_| body)
+            });
+        let body = match changed {
+            Ok(body) => body,
+            Err(problem) => return Ok(Err(problem)),
+        };
         if !update_document(host, &channels.settings, &document, body).await? {
             let problem = "someone else changed the settings. Try again";
             return Ok(Err(problem.into()));

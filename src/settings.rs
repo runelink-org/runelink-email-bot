@@ -1,10 +1,7 @@
 //! The settings that the server's admins change, as JSON in a document or with
 //! commands. Nothing secret may go here, since the members can read it.
 
-use std::{
-    collections::HashSet,
-    ops::{Range, RangeInclusive},
-};
+use std::{collections::HashSet, ops::RangeInclusive};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -15,13 +12,6 @@ use crate::{credentials::provider, host::MAX_TITLE_CHARS};
 const DEFAULT_HISTORY_DAYS: u16 = 90;
 const DEFAULT_SYNC_INTERVAL: u64 = 60;
 const SYNC_INTERVALS: RangeInclusive<u64> = 5..=24 * 60 * 60;
-
-const INTRO: &str = "\
-The accounts that the email bot posts emails of. It is easiest to change them \
-with commands, which `/help` lists. You can also edit the block below, and the \
-bot follows within seconds.
-
-Never put a password here, since everyone in this server can read it.";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -101,9 +91,8 @@ impl AccountSettings {
 impl Settings {
     /// Read the settings from their document, or say what is wrong with them.
     pub fn read(document: &str) -> Result<Self, String> {
-        let json = &document[json_block(document)?];
-        let mut settings =
-            serde_json::from_str::<Self>(json).map_err(|it| describe(&it))?;
+        let mut settings = serde_json::from_str::<Self>(document)
+            .map_err(|error| describe(&error))?;
         if settings
             .sync_interval_seconds
             .is_some_and(|it| !SYNC_INTERVALS.contains(&it))
@@ -142,19 +131,8 @@ impl Settings {
         Ok(settings)
     }
 
-    /// A new document with the settings.
+    /// The document for these settings, which is nothing but JSON.
     pub fn document(&self) -> String {
-        format!("{INTRO}\n\n```json\n{}\n```\n", self.json())
-    }
-
-    /// Replace the settings in a document, and leave the text around them.
-    pub fn write(&self, document: &mut String) -> Result<(), String> {
-        let block = json_block(document)?;
-        document.replace_range(block, &self.json());
-        Ok(())
-    }
-
-    fn json(&self) -> String {
         serde_json::to_string_pretty(self).expect("settings are valid JSON")
     }
 
@@ -310,30 +288,6 @@ fn describe(error: &serde_json::Error) -> String {
     }
 }
 
-/// Where the settings are in their document.
-fn json_block(document: &str) -> Result<Range<usize>, String> {
-    let mut start = None;
-    let mut offset = 0;
-    for line in document.split_inclusive('\n') {
-        let end = offset + line.len();
-        match start {
-            None if line.trim().eq_ignore_ascii_case("```json") => {
-                start = Some(end);
-            }
-            Some(start) if line.trim() == "```" => {
-                let json = document[start..offset].trim_end();
-                return Ok(start..start + json.len());
-            }
-            _ => {}
-        }
-        offset = end;
-    }
-    Err(
-        "the document needs a block that starts with ```json and ends with ```"
-            .into(),
-    )
-}
-
 /// An address as it is compared with others. It is shown in Markdown and typed
 /// in shells, so it can't have characters that mean something there.
 pub fn clean_address(address: &str) -> Result<String, String> {
@@ -356,10 +310,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn commands_keep_the_text_around_the_settings() {
+    fn commands_change_the_settings() {
         let mut settings = Settings::default();
-        let empty = settings.document();
-        assert_eq!(Settings::read(&empty), Ok(settings.clone()));
         settings.add("Me@Gmail.com").unwrap();
         assert!(
             settings
@@ -377,10 +329,7 @@ mod tests {
         ] {
             settings.set("A@b.c", setting, value).unwrap();
         }
-        let mut document = format!("Mine\n{empty}\nMore");
-        settings.write(&mut document).unwrap();
-        assert!(document.starts_with("Mine\n") && document.ends_with("\nMore"));
-        assert_eq!(Settings::read(&document), Ok(settings.clone()));
+        assert_eq!(Settings::read(&settings.document()), Ok(settings.clone()));
 
         let [gmail, other] = &settings.accounts[..] else {
             panic!("there are two");
@@ -433,11 +382,11 @@ mod tests {
 
     #[test]
     fn wrong_settings_are_refused() {
-        let read =
-            |json: &str| Settings::read(&format!("```json\n{json}\n```"));
+        let read = Settings::read;
         assert!(read(r#"{"accounts": [{"address": "a@b.c"}]}"#).is_ok());
         for (json, expected) in [
             ("{", "line 1"),
+            ("nothing", "can't be read"),
             (r#"{"accounts": [{"address": "a"}]}"#, "address"),
             (r#"{"accounts": [{"address": "a`b@c.d"}]}"#, "address"),
             (
@@ -469,8 +418,5 @@ mod tests {
             assert!(error.contains(expected), "{error}");
             assert!(!error.contains("hunter2"), "{error}");
         }
-        assert!(Settings::read("nothing").unwrap_err().contains("block"));
-        let other = "Mine\r\n```JSON \r\n{\"accounts\": []}\r\n```\r\n";
-        assert_eq!(Settings::read(other), Ok(Settings::default()));
     }
 }
