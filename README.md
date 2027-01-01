@@ -16,7 +16,16 @@ A bot that posts the emails of your mailboxes in forums of a private [Runelink](
 
 Only run one bot for each server and each mailbox.
 
-Gmail, iCloud, Yahoo, and Fastmail need an app password, and the bot knows their mail servers. It asks for the mail server of others. Microsoft only allows OAuth, which isn't supported yet.
+Gmail, iCloud, Yahoo, and Fastmail need an app password, and the bot knows their mail servers. For others, it looks up what the domain says its mail server is, and shows you that before it asks for the password. If it finds nothing, or you say no, it asks for the server. Microsoft only allows OAuth, which isn't supported yet.
+
+Scripts and agents use flags, with the token or password on stdin, so that it isn't in the command:
+
+```sh
+runelink-email-bot login --server <id>@<host> --token-stdin < token.txt
+runelink-email-bot login you@example.com --password-stdin < password.txt
+```
+
+Without a terminal, or with `--non-interactive`, `login` never asks. If it had to look up the mail server, it only says what it found. Check that, and run it again with `--imap-server`.
 
 ## Use it
 
