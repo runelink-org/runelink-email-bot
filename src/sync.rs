@@ -19,6 +19,10 @@ use crate::{
     post::PostState,
 };
 
+/// How long before an old email its copies are looked for. They may have taken
+/// different ways, and the mail server may be in another time zone.
+const BETWEEN_COPIES: time::Duration = time::Duration::days(7);
+
 /// How many emails' headers to read at once.
 const BATCH: usize = 200;
 
@@ -53,6 +57,10 @@ struct Unreadable {
 struct Copies {
     uid_validity: u32,
     by_uid: HashMap<u32, Copy>,
+    /// Emails that are too old to post, so that they aren't read each time.
+    /// They have their `Message-ID`, or [`parse::id`] if they were read, since
+    /// another copy may be posted later.
+    too_old: HashMap<u32, String>,
 }
 
 struct Copy {
@@ -177,7 +185,9 @@ impl Mail {
             folder: folder.name.clone(),
             email: None,
         };
-        let found = match connection.open_folder(folder, since).await {
+        let (old_since, old_ids) = self.old_emails(index, since);
+        let opened = connection.open_folder(folder, since, old_since).await;
+        let found = match opened {
             Ok(found) => found,
             // Such as one that this user may only list. What is known of it
             // stays.
@@ -203,16 +213,21 @@ impl Mail {
             .and_modify(|copies| {
                 if copies.uid_validity != validity {
                     copies.by_uid.clear();
+                    copies.too_old.clear();
                 }
                 copies.uid_validity = validity;
             })
             .or_insert_with(|| Copies {
                 uid_validity: validity,
                 by_uid: HashMap::new(),
+                too_old: HashMap::new(),
             });
         copies.by_uid.retain(|uid, _| found.uids.contains(uid));
+        copies
+            .too_old
+            .retain(|uid, id| found.old.contains(uid) && !old_ids.contains(id));
         for (uid, copy) in &mut copies.by_uid {
-            copy.seen = found.seen.contains(uid);
+            copy.seen = !found.unseen.contains(uid);
         }
 
         let mut new = found
@@ -221,6 +236,7 @@ impl Mail {
             .copied()
             .filter(|uid| {
                 !copies.by_uid.contains_key(uid)
+                    && !copies.too_old.contains_key(uid)
                     && self
                         .unreadable
                         .get(&place(folder, validity, *uid))
@@ -228,6 +244,31 @@ impl Mail {
             })
             .collect::<Vec<_>>();
         new.sort_unstable();
+        let (old, mut new) = new
+            .into_iter()
+            .partition::<Vec<_>, _>(|uid| found.old.contains(uid));
+        for uids in old.chunks(BATCH) {
+            let ids = match connection.header_ids(uids).await {
+                Ok(ids) => HashMap::<_, _>::from_iter(ids),
+                // The whole headers tell too
+                Err(error) if error.is_refusal() => HashMap::new(),
+                Err(error) => {
+                    for uid in uids {
+                        self.leave_out(place(folder, validity, *uid), &error);
+                    }
+                    return Err(error);
+                }
+            };
+            for uid in uids {
+                match (ids.get(uid), self.folders.get_mut(&folder.name)) {
+                    (Some(id), Some(copies)) if !old_ids.contains(id) => {
+                        copies.too_old.insert(*uid, id.clone());
+                        self.unreadable.remove(&place(folder, validity, *uid));
+                    }
+                    _ => new.push(*uid),
+                }
+            }
+        }
         let batch = if self.is_careful { 1 } else { BATCH };
         for uids in new.chunks(batch) {
             let headers = match connection.headers(uids).await {
@@ -264,6 +305,7 @@ impl Mail {
                         connection,
                         headers,
                         email_place,
+                        found.old.contains(&uid).then_some(&old_ids),
                         authserv_id,
                         index,
                     )
@@ -271,9 +313,17 @@ impl Mail {
                 {
                     Ok(id) => {
                         self.unreadable.remove(&place);
-                        let seen = found.seen.contains(&uid);
-                        if let Some(copies) = self.folders.get_mut(&folder.name)
+                        let seen = !found.unseen.contains(&uid);
+                        let Some(copies) = self.folders.get_mut(&folder.name)
+                        else {
+                            continue;
+                        };
+                        if found.old.contains(&uid)
+                            && !index.emails.contains_key(&id)
+                            && !self.pending.contains_key(&id)
                         {
+                            copies.too_old.insert(uid, id);
+                        } else {
                             copies.by_uid.insert(uid, Copy { id, seen });
                         }
                     }
@@ -289,12 +339,44 @@ impl Mail {
         Ok(())
     }
 
-    /// Find out which email a copy is of, and read it if it is new.
+    /// Since when to look for emails that are posted or will be, and may have
+    /// copies from before a date, and their IDs and `Message-ID`s. Those from
+    /// before it may also be read by now.
+    fn old_emails(
+        &self,
+        index: &Index,
+        since: Date,
+    ) -> (Option<Date>, HashSet<String>) {
+        let posted = index
+            .emails
+            .iter()
+            .map(|(id, it)| (id, it.received_at, &it.header_id));
+        let pending = self
+            .pending
+            .iter()
+            .map(|(id, it)| (id, it.received_at, &it.email.header_id));
+        let mut first = None;
+        let mut ids = HashSet::new();
+        for (id, received_at, header_id) in posted.chain(pending) {
+            let date = received_at.to_utc().date();
+            if date < since.saturating_add(BETWEEN_COPIES) {
+                first = Some(first.map_or(date, |it| date.min(it)));
+                ids.insert(id.clone());
+                ids.extend(header_id.clone());
+            }
+        }
+        (first.map(|date| date.saturating_sub(BETWEEN_COPIES)), ids)
+    }
+
+    /// Find out which email a copy is of, and read it if it is new. With
+    /// `old_ids`, it is too old to post, unless it is a copy of one that has one
+    /// of these IDs.
     async fn identify(
         &mut self,
         connection: &mut Connection,
         headers: Headers,
         place: EmailPlace,
+        old_ids: Option<&HashSet<String>>,
         authserv_id: Option<&str>,
         index: &Index,
     ) -> ImapResult<EmailId> {
@@ -310,6 +392,12 @@ impl Mail {
             .or_else(|| index.find_by_fingerprint(&fingerprint_text))
         {
             return Ok(id.clone());
+        }
+        if let Some(old_ids) = old_ids {
+            let header_id = parse::header_id(&headers.raw);
+            if header_id.as_ref().is_none_or(|id| !old_ids.contains(id)) {
+                return Ok(header_id.unwrap_or(fingerprint_text));
+            }
         }
         let Some(raw) = connection.email(&headers).await? else {
             return Err(Error::No("no text or time".into()).into());
@@ -329,6 +417,11 @@ impl Mail {
         .await
         .map_err(|_| ImapError::unreadable("reading it failed"))?;
         let id = parse::id(&email, &fingerprint);
+        let is_known =
+            index.emails.contains_key(&id) || self.pending.contains_key(&id);
+        if old_ids.is_some() && !is_known {
+            return Ok(id);
+        }
         self.ids.insert(fingerprint_text.clone(), id.clone());
         if !index.emails.contains_key(&id) {
             let mut pending = Pending {
@@ -464,7 +557,295 @@ impl std::fmt::Display for Place {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use time::macros::{date, format_description};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
+
     use super::*;
+
+    const SINCE: Date = date!(2026 - 01 - 01);
+
+    #[derive(Clone)]
+    struct Stored {
+        uid: u32,
+        date: Date,
+        seen: bool,
+        headers: String,
+    }
+
+    /// A mailbox on a server of its own.
+    #[derive(Default)]
+    struct FakeMailbox {
+        folders: Vec<(&'static str, Vec<Stored>)>,
+        /// Ends the connection at commands with this.
+        broken: Option<&'static str>,
+        /// How many emails were read in full.
+        read: usize,
+    }
+
+    impl FakeMailbox {
+        fn folder(&mut self, name: &str) -> &mut Vec<Stored> {
+            let mut folders = self.folders.iter_mut();
+            &mut folders.find(|it| it.0 == name).unwrap().1
+        }
+
+        fn add(&mut self, folder: &str, date: Date, seen: bool, headers: &str) {
+            let emails = self.folder(folder);
+            emails.push(Stored {
+                uid: emails.last().map_or(1, |it| it.uid + 1),
+                date,
+                seen,
+                headers: format!("{headers}Subject: {headers:.20?}\r\n"),
+            });
+        }
+
+        fn answer(&mut self, opened: &mut String, command: &str) -> String {
+            let words = command.split_whitespace().collect::<Vec<_>>();
+            match *words {
+                ["CAPABILITY"] => "* CAPABILITY IMAP4rev1\r\n".into(),
+                ["LIST", ..] => self
+                    .folders
+                    .iter()
+                    .map(|(name, _)| format!("* LIST () \"/\" {name}\r\n"))
+                    .collect(),
+                ["EXAMINE", name] => {
+                    *opened = name.trim_matches('"').into();
+                    let count = self.folder(opened).len();
+                    format!(
+                        "* {count} EXISTS\r\n* OK [UIDVALIDITY 1] valid\r\n"
+                    )
+                }
+                ["UID", "SEARCH", ref query @ ..] => {
+                    let day = |word| {
+                        let at = query.iter().position(|it| *it == word)?;
+                        let format = format_description!(
+                            "[day padding:none]-[month repr:short]-[year]"
+                        );
+                        Some(Date::parse(query[at + 1], format).unwrap())
+                    };
+                    let (start, end) = (day("SINCE"), day("BEFORE"));
+                    let is_found = |it: &&Stored| {
+                        start.is_none_or(|start| it.date >= start)
+                            && end.is_none_or(|end| it.date < end)
+                            && !(query.contains(&"UNSEEN") && it.seen)
+                    };
+                    let uids = self
+                        .folder(opened)
+                        .iter()
+                        .filter(is_found)
+                        .map(|it| format!(" {}", it.uid))
+                        .collect::<String>();
+                    format!("* SEARCH{uids}\r\n")
+                }
+                ["UID", "FETCH", set, ..] => {
+                    let is_asked = |uid| {
+                        set.split(',').any(|range| {
+                            let (first, last) =
+                                range.split_once(':').unwrap_or((range, range));
+                            (first.parse().unwrap()..=last.parse().unwrap())
+                                .contains(&uid)
+                        })
+                    };
+                    let only_ids = command.contains("HEADER.FIELDS");
+                    let is_whole = command.contains("BODY.PEEK[]");
+                    let emails = self
+                        .folder(opened)
+                        .iter()
+                        .filter(|it| is_asked(it.uid))
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    self.read += if is_whole { emails.len() } else { 0 };
+                    emails
+                        .iter()
+                        .map(|it| {
+                            let lines = it.headers.split_inclusive('\n');
+                            let mut text = lines
+                                .filter(|line| {
+                                    !only_ids || line.starts_with("Message-ID")
+                                })
+                                .collect::<String>();
+                            text.push_str("\r\n");
+                            format!(
+                                "* 1 FETCH (UID {} INTERNALDATE \"{} 12:00:00 \
+                                 +0000\" RFC822.SIZE 9 BODY[] {{{}}}\r\n{text})\r\n",
+                                it.uid,
+                                crate::imap::search_date(it.date),
+                                text.len()
+                            )
+                        })
+                        .collect()
+                }
+                _ => String::new(),
+            }
+        }
+    }
+
+    async fn serve(
+        mailbox: Arc<Mutex<FakeMailbox>>,
+        stream: DuplexStream,
+    ) -> std::io::Result<()> {
+        let (read, mut write) = tokio::io::split(stream);
+        let mut commands = BufReader::new(read).lines();
+        let mut opened = String::new();
+        write.write_all(b"* OK hi\r\n").await?;
+        while let Some(command) = commands.next_line().await? {
+            let (tag, command) = command.split_once(' ').unwrap();
+            let answer = {
+                let mut mailbox = mailbox.lock().unwrap();
+                if mailbox.broken.is_some_and(|it| command.contains(it)) {
+                    break;
+                }
+                mailbox.answer(&mut opened, command)
+            };
+            let answer = format!("{answer}{tag} OK done\r\n");
+            write.write_all(answer.as_bytes()).await?;
+        }
+        Ok(())
+    }
+
+    async fn sync(
+        mail: &mut Mail,
+        mailbox: &Arc<Mutex<FakeMailbox>>,
+        index: &Index,
+    ) -> ImapResult<()> {
+        let (ours, theirs) = tokio::io::duplex(4096);
+        tokio::spawn(serve(mailbox.clone(), theirs));
+        let mut connection = Connection::for_test(ours).await?;
+        let account = crate::settings::AccountSettings::new(String::new());
+        let folders = connection.folders(&account).await?;
+        mail.sync(&mut connection, &folders, SINCE, None, index)
+            .await
+    }
+
+    /// The folders that an email with a header is in, if it is pending.
+    fn folders_of(mail: &Mail, header: &str) -> Option<Vec<String>> {
+        let has_header = |pending: &Pending| {
+            let subject = pending.email.subject.as_deref();
+            subject.is_some_and(|it| it.contains(header))
+        };
+        let (id, _) = mail.pending.iter().find(|(_, it)| has_header(it))?;
+        let locations = mail.locations();
+        let location = locations.get(&**id)?;
+        let mut folders = location
+            .folders
+            .iter()
+            .map(|it| it.to_string())
+            .collect::<Vec<_>>();
+        folders.sort();
+        Some(folders)
+    }
+
+    #[tokio::test]
+    async fn copies_of_old_emails_are_found() {
+        let mailbox = Arc::new(Mutex::new(FakeMailbox {
+            // The bot has to go through the inbox first by itself
+            folders: ["Archive", "INBOX", "Sent"].map(|it| (it, vec![])).into(),
+            ..Default::default()
+        }));
+        let old = date!(2020 - 01 - 10);
+        let change = |change: &dyn Fn(&mut FakeMailbox)| {
+            change(&mut mailbox.lock().unwrap());
+        };
+        change(&|it| {
+            it.add("INBOX", old, false, "Message-ID: <a@x>\r\n");
+            it.folder("INBOX")[0]
+                .headers
+                .push_str("Received: way 1\r\n");
+            it.add(
+                "Sent",
+                date!(2020 - 01 - 07),
+                true,
+                "Message-ID: <a@x>\r\n",
+            );
+            // Without an ID, and only posted later
+            it.add("INBOX", old, true, "X-No: id\r\n");
+            it.add("Archive", old, true, "X-No: id\r\n");
+            for _ in 0..3 {
+                it.add("Archive", old, true, "Message-ID: <other@x>\r\n");
+            }
+            it.add("Archive", old, false, "Message-ID: <unread@x>\r\n");
+        });
+        let index = Index::for_test([]);
+        let mut mail = Mail::default();
+        sync(&mut mail, &mailbox, &index).await.unwrap();
+        assert_eq!(folders_of(&mail, "a@x").unwrap(), ["INBOX", "Sent"]);
+        assert_eq!(mail.pending.len(), 1);
+        sync(&mut mail, &mailbox, &index).await.unwrap();
+        assert_eq!(mail.pending.len(), 1);
+        assert_eq!(mailbox.lock().unwrap().read, 2);
+
+        change(&|it| {
+            it.folder("INBOX")[0].seen = true;
+            it.folder("INBOX")[1].seen = false;
+        });
+        for _ in 0..2 {
+            sync(&mut mail, &mailbox, &index).await.unwrap();
+        }
+        assert_eq!(folders_of(&mail, "a@x").unwrap(), ["INBOX", "Sent"]);
+        assert_eq!(folders_of(&mail, "X-No").unwrap(), ["Archive", "INBOX"]);
+        assert!(mail.locations().values().all(|it| it.seen));
+
+        change(&|it| it.folder("INBOX").clear());
+        sync(&mut mail, &mailbox, &index).await.unwrap();
+        assert_eq!(folders_of(&mail, "a@x").unwrap(), ["Sent"]);
+        assert_eq!(folders_of(&mail, "X-No").unwrap(), ["Archive"]);
+
+        // They are still there once they are posted, also after a restart
+        let index = Index::for_test(&mail.pending);
+        let mut mail = Mail::default();
+        sync(&mut mail, &mailbox, &index).await.unwrap();
+        assert!(mail.missing.is_empty() && mail.pending.is_empty());
+        assert!(!mail.has_unreadable());
+        change(&|it| it.folder("Sent").clear());
+        sync(&mut mail, &mailbox, &index).await.unwrap();
+        assert_eq!(mail.missing.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn copies_on_both_sides_of_the_first_day_are_found() {
+        let mailbox = Arc::new(Mutex::new(FakeMailbox {
+            folders: ["INBOX", "Sent"].map(|it| (it, vec![])).into(),
+            ..Default::default()
+        }));
+        {
+            let mut mailbox = mailbox.lock().unwrap();
+            let id = "Message-ID: <a@x>\r\n";
+            mailbox.add("INBOX", date!(2026 - 01 - 02), false, id);
+            mailbox.add("Sent", date!(2025 - 12 - 31), true, id);
+        }
+        let mut mail = Mail::default();
+        sync(&mut mail, &mailbox, &Index::for_test([]))
+            .await
+            .unwrap();
+        assert_eq!(folders_of(&mail, "a@x").unwrap(), ["INBOX", "Sent"]);
+    }
+
+    #[tokio::test]
+    async fn unreadable_old_emails_dont_hold_up_others() {
+        let mailbox = Arc::new(Mutex::new(FakeMailbox {
+            folders: ["INBOX", "Archive"].map(|it| (it, vec![])).into(),
+            broken: Some("HEADER.FIELDS"),
+            ..Default::default()
+        }));
+        {
+            let mut mailbox = mailbox.lock().unwrap();
+            let id = |id| format!("Message-ID: <{id}@x>\r\n");
+            let old = date!(2020 - 01 - 10);
+            mailbox.add("INBOX", old, false, &id("old"));
+            mailbox.add("Archive", old, true, &id("other"));
+            mailbox.add("Archive", SINCE, true, &id("new"));
+        }
+        let index = Index::for_test([]);
+        let mut mail = Mail::default();
+        for _ in 0..2 {
+            assert!(sync(&mut mail, &mailbox, &index).await.is_err());
+        }
+        sync(&mut mail, &mailbox, &index).await.unwrap();
+        assert_eq!(mail.pending.len(), 2);
+        // So nothing is deleted
+        assert!(mail.has_unreadable());
+    }
 
     #[test]
     fn missing_emails_that_come_back_start_again() {

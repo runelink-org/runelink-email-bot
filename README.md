@@ -42,7 +42,7 @@ Each account has an `address` and these settings, which are all optional:
 | Setting | Meaning |
 | --- | --- |
 | `title` | The name of the account's forum, which is the address by default. Renaming the forum changes this too. |
-| `history_days` | How many days of email to post at first, 90 by default. A higher value posts older emails later on, and a lower one deletes nothing. |
+| `history_days` | How many days of email to post at first, 90 by default. Unread emails in the inbox are posted however old they are. A higher value posts older emails later on, and a lower one deletes nothing. |
 | `sent`, `drafts` | The names of these folders, if your provider doesn't say which they are and their names aren't English. Use full names, such as `INBOX.Gesendet`. |
 | `excluded` | A list of folders to skip, with those in them, such as `/set you@example.com excluded INBOX.Papierkorb, INBOX.Alt`. |
 | `authserv_id` | The name that your provider gives itself at the start of the `Authentication-Results` headers of emails you receive. With it, messages have the provider's result of checking who emails are really from (DMARC). It has to be the exact name in the header with `dmarc=`, and only the first header with it counts. Only set it if your provider removes headers with this name that emails already came with. Gmail's is known. |
@@ -79,7 +79,7 @@ To move the bot to another machine, stop it, and copy this file or run the `logi
 ## Try it carefully first
 
 1. Use a mailbox that matters little, and a new private server that only you are in, besides the bot.
-2. After `/add`, send `/set you@example.com history_days 7`, and only then run `login you@example.com`.
+2. After `/add`, send `/set you@example.com history_days 7`, and only then run `login you@example.com`. Old unread emails in the inbox are still posted, so mark them as read before if there are many.
 3. For Gmail, check in its settings for IMAP that folder sizes aren't limited, and in those for labels that All Mail is shown in IMAP.
 4. Note the unread count of each folder, and which emails are read or starred. Compare them after the import, and again a day later. Nothing should have changed.
 5. Watch the `status` document, and the log for `Can't read` and `ERROR`.
@@ -91,7 +91,7 @@ To move the bot to another machine, stop it, and copy this file or run the `logi
 - Email that you delete, or move to spam or trash, is deleted in Runelink a day later, in case it comes back. Its post closes at once if nothing else of it is in the inbox. Only time in which the bot runs and reaches the mail server counts, and it starts again when the bot does, or when you change the settings of the account. So a bot that is restarted every day, or on a computer that is off every night, never deletes anything. It also deletes nothing while a folder or an email can't be read, however long that lasts. If it is a folder that you can't open, add it to `excluded`. A post goes with its last email, unless someone wrote in it.
 - If ten or more emails, and over a quarter of them, are missing at the same time, the bot says so in the `status` document, and deletes nothing until none are missing any more. That includes emails that you delete in the meantime. A loss that stays below these limits isn't noticed, even if more follows after it was deleted. If you meant to delete the emails, send the command that the `status` document shows. If more are missing by the next check, or something can't be read, the bot deletes nothing and waits for a new one. Deleting their posts in Runelink also works.
 - Emails from your own address count as sent by you only if they are in the folder of sent emails, since anyone can put your address in `From`. Others are shown as `Unverified`, after a few minutes without one there, or a day if a folder or email can't be read. Emails that failed the provider's check (see `authserv_id`) are shown as `Failed sender check`.
-- Drafts, spam, and trash aren't posted, and neither is email from before `history_days`.
+- Drafts, spam, and trash aren't posted, and neither is email from before `history_days`, except what is unread in the inbox, however old it is. Such an old email stays after you read or archive it, but if its message is deleted in Runelink then, it isn't posted anew.
 - Attachments are attached to the message, up to 10 for each email, with images from the middle of the text last. A line at the top of the message says how many are missing, such as those that are larger than the host allows (100 MiB by default), or once the host's limit for uploads on a day (1 GiB by default) is reached. Only the first 64 MiB of an email are read, and up to 30 of its attachments are tried. If reading or uploading them fails a few times, the email is posted without them, and they aren't added later. To try it again, delete the message, and the bot posts it anew.
 - Bodies are plain text, and HTML is turned into text that shows where links lead. Text quoted at the end of a reply is left out if it is all of another email in the post, and added when that is deleted. Text after the first 1 MiB of an email is left out, and texts and titles that are longer than hosts allow (10,000 and 200 characters) are cut off. In long HTML emails, only the host of long links is shown.
 
@@ -113,7 +113,7 @@ Treat all of it as untrusted: anyone can send an email with any text, including 
 - Reading an email with attachments takes up to about four times its size in memory, and each mailbox may do so at the same time.
 - An email that fails a few times is left out until the bot starts again if the host refuses it as invalid, and is otherwise tried every hour. Others are still posted, and the log has an error.
 - Emails are in the order they were posted. One that turns up late, such as from the trash, comes last.
-- The bot keeps no files, so it reads its forums and the headers of all recent emails whenever it starts. It also reads its forums again after losing the connection to the host.
+- The bot keeps no files, so it reads its forums and the headers of all recent emails whenever it starts, and the `Message-ID`s of all others since the oldest email it posted. It also reads its forums again after losing the connection to the host.
 - Whoever operates the server's host can read the emails.
 
 ## Open points

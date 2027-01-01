@@ -21,7 +21,7 @@ use tokio::{
 };
 use tokio_rustls::{TlsConnector, rustls};
 
-use crate::{credentials::Login, settings::AccountSettings};
+use crate::{credentials::Login, parse, settings::AccountSettings};
 
 /// How long the server may take over a command, or over a batch of emails.
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -121,11 +121,13 @@ pub struct Folder {
     pub kind: FolderKind,
 }
 
-/// The state of a folder's recent emails.
+/// The state of a folder's emails.
 pub struct FolderState {
     pub uid_validity: u32,
     pub uids: HashSet<u32>,
-    pub seen: HashSet<u32>,
+    /// Those that are too old to post, but may be copies of others.
+    pub old: HashSet<u32>,
+    pub unseen: HashSet<u32>,
 }
 
 pub struct Headers {
@@ -193,6 +195,11 @@ impl Connection {
             Self::log_in(stream, &login.username, password).await?;
         connection.can_idle &= may_idle;
         Ok(connection)
+    }
+
+    #[cfg(test)]
+    pub async fn for_test(stream: tokio::io::DuplexStream) -> ImapResult<Self> {
+        Self::log_in(Box::new(stream), "me", "password").await
     }
 
     async fn log_in(
@@ -291,6 +298,8 @@ impl Connection {
                 FolderKind::Drafts | FolderKind::Excluded | FolderKind::Unused
             ) && !excluded.iter().any(|name| folder.name.starts_with(name))
         });
+        // Its old emails are then looked for in the others
+        folders.sort_by_key(|folder| folder.kind != FolderKind::Inbox);
         Ok(folders)
     }
 
@@ -360,32 +369,46 @@ impl Connection {
         })
     }
 
-    /// Open a folder and find its emails that arrived since a date.
+    /// Open a folder and find its emails that arrived since a date, and in the
+    /// inbox also unread ones from before. With `old_since`, all others since
+    /// that date are found too.
     pub async fn open_folder(
         &mut self,
         folder: &Folder,
         since: Date,
+        old_since: Option<Date>,
     ) -> ImapResult<FolderState> {
         let (exists, uid_validity) = self.examine(&folder.name).await?;
-        let since = since
-            .format(format_description!(
-                "[day padding:none]-[month repr:short]-[year]"
-            ))
-            .expect("dates have what the format needs");
-        let mut uids = HashSet::new();
-        let mut seen = HashSet::new();
-        // Some servers refuse to search an empty folder
-        if exists > 0 {
-            // Folders with every email have drafts too
-            let query = format!("SINCE {since} UNDELETED UNDRAFT");
-            seen = self.search(&format!("{query} SEEN")).await?;
-            uids = self.search(&query).await?;
-        }
-        Ok(FolderState {
+        let mut found = FolderState {
             uid_validity,
-            uids,
-            seen,
-        })
+            uids: HashSet::new(),
+            old: HashSet::new(),
+            unseen: HashSet::new(),
+        };
+        // Some servers refuse to search an empty folder
+        if exists == 0 {
+            return Ok(found);
+        }
+        // Folders with every email have drafts too
+        let all = "UNDELETED UNDRAFT";
+        let day = search_date(since);
+        found.uids = self.search(&format!("SINCE {day} {all}")).await?;
+        if let Some(start) = old_since.map(search_date) {
+            let query = format!("SINCE {start} BEFORE {day} {all}");
+            found.old = self.search(&query).await?;
+        }
+        // Last, so that one that arrives meanwhile doesn't seem to be read
+        if folder.kind == FolderKind::Inbox {
+            found.unseen = self.search(&format!("UNSEEN {all}")).await?;
+            found.uids.extend(&found.unseen);
+        } else {
+            let start = search_date(old_since.unwrap_or(since));
+            let query = format!("SINCE {start} UNSEEN {all}");
+            found.unseen = self.search(&query).await?;
+        }
+        found.old.retain(|uid| !found.uids.contains(uid));
+        found.uids.extend(&found.old);
+        Ok(found)
     }
 
     async fn search(&mut self, query: &str) -> ImapResult<HashSet<u32>> {
@@ -420,6 +443,25 @@ impl Connection {
                 })?,
                 raw: find(values, body_section)?,
             })
+        })
+        .await
+    }
+
+    /// The `Message-ID`s of emails in the open folder that have one.
+    pub async fn header_ids(
+        &mut self,
+        uids: &[u32],
+    ) -> ImapResult<Vec<(u32, String)>> {
+        let query = format!(
+            "(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]<0.{MAX_HEADER_BYTES}>)"
+        );
+        self.fetch(uids, &query, |values| {
+            let uid = find(values, |value| match value {
+                AttributeValue::Uid(uid) => Some(*uid),
+                _ => None,
+            })?;
+            let header = find(values, body_section)?;
+            Some((uid, parse::header_id(&header)?))
         })
         .await
     }
@@ -705,6 +747,14 @@ fn decode_utf7(name: &str) -> Option<String> {
     Some(decoded)
 }
 
+/// A date as searches have it.
+pub fn search_date(date: Date) -> String {
+    date.format(format_description!(
+        "[day padding:none]-[month repr:short]-[year]"
+    ))
+    .expect("dates have what the format needs")
+}
+
 #[cfg(test)]
 mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -815,14 +865,16 @@ mod tests {
             .folders(&AccountSettings::new(String::new()))
             .await?;
         let since = Date::from_calendar_date(2026, time::Month::May, 1);
-        let state = connection.open_folder(&folders[0], since.unwrap()).await?;
+        let state = connection
+            .open_folder(&folders[0], since.unwrap(), None)
+            .await?;
         Ok(state.uids.len())
     }
 
     #[tokio::test]
     async fn failures_never_look_like_an_empty_folder() {
         assert_eq!(read_inbox("nothing", None).await.unwrap(), 1);
-        for word in ["LIST", "EXAMINE", "UNDRAFT SEEN", "SEARCH"] {
+        for word in ["LIST", "EXAMINE", "UNSEEN", "SEARCH"] {
             for answer in ["NO busy", "BAD busy"] {
                 let error = read_inbox(word, Some(answer)).await.unwrap_err();
                 assert!(error.is_refusal(), "{word}: {error}");

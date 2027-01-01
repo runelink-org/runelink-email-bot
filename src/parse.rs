@@ -598,6 +598,12 @@ fn clean_address(address: &str) -> String {
     address.trim_end_matches('.').into()
 }
 
+/// The same as [`Email::header_id`], given only the headers.
+pub fn header_id(headers: &[u8]) -> Option<String> {
+    let message = MessageParser::default().parse_headers(headers)?;
+    message.message_id().and_then(clean_id)
+}
+
 fn clean_id(id: &str) -> Option<String> {
     let id = id.trim();
     (!id.is_empty()

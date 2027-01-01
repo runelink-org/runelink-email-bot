@@ -32,7 +32,8 @@ Example: `/remove you@example.com`",
 Settings:
 
 - `title`: name of its forum. Renaming the forum works too
-- `history_days`: how many days of email to post. Lowering it deletes nothing
+- `history_days`: how many days of email to post, besides all unread emails in \
+the inbox. Lowering it deletes nothing
 - `sent`, `drafts`: names of these folders, if the bot doesn't find them
 - `excluded`: folders to skip, separated by commas
 - `authserv_id`: for checking senders. The README has more
