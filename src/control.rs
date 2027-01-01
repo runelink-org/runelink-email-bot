@@ -48,6 +48,8 @@ const SETTINGS: &str = "settings";
 const BACKUP: &str = "settings backup";
 const STATUS: &str = "status";
 const COMMANDS: &str = "commands";
+/// The category that new forums are made in.
+const MAILBOXES: &str = "Mailboxes";
 
 /// An account whose emails are synced, until this is dropped.
 struct Running {
@@ -163,6 +165,11 @@ impl Control {
                 self.create_channel(host, COMMANDS, kind, None).await?
             }
         };
+        // Accounts would each make their own if they all started without one
+        if mailboxes_category(&server.channels).is_none() {
+            let kind = ServerChannelKind::Category;
+            self.create_channel(host, MAILBOXES, kind, None).await?;
+        }
         let commands = command_channel
             .text_channel_ref()
             .ok_or(HostError::Unexpected)?;
@@ -707,6 +714,19 @@ impl Control {
 }
 
 /// A text that the bot put in a channel's metadata.
+/// The category for forums, unless it was deleted since the bot started.
+pub fn mailboxes_category(
+    channels: &[ServerChannel],
+) -> Option<ServerChannelId> {
+    channels
+        .iter()
+        .filter(|it| {
+            it.is_category() && email_value(it, "channel") == Some(MAILBOXES)
+        })
+        .min_by_key(|channel| channel.created_at)
+        .map(|channel| channel.id)
+}
+
 fn email_value<'a>(channel: &'a ServerChannel, key: &str) -> Option<&'a str> {
     channel.metadata.as_ref()?.get("email")?.get(key)?.as_str()
 }
