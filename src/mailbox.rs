@@ -285,7 +285,9 @@ impl Syncer {
                 &forum.index,
             )
             .await?;
-            forum.post(mail, &mut connection, &folders, config).await?;
+            forum
+                .post(mail, &mut connection, &folders, config, true)
+                .await?;
             let confirmed = self.shared.status().confirmed.take();
             forum.delete_missing(mail, confirmed).await?;
             forum.restore_quotes(mail).await?;
@@ -316,7 +318,9 @@ impl Syncer {
                     &forum.index,
                 )
                 .await?;
-                forum.post(mail, &mut connection, &folders, config).await?;
+                forum
+                    .post(mail, &mut connection, &folders, config, false)
+                    .await?;
                 forum.apply_updates(mail)?;
                 forum.update_posts(mail, &folders).await?;
                 forum.show_status(mail);

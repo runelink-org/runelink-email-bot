@@ -17,6 +17,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::OffsetDateTime;
 
+#[cfg(test)]
+use crate::sync::Pending;
 use crate::{
     host::{Host, HostResult, request},
     parse, sender,
@@ -80,8 +82,8 @@ pub struct Posted {
     pub message_ref: MessageRef,
     /// Whether it started the post, which puts its message in the forum.
     pub is_starter: bool,
-    header_id: Option<String>,
-    received_at: OffsetDateTime,
+    pub header_id: Option<String>,
+    pub received_at: OffsetDateTime,
     pub hidden_quote: Option<HiddenQuote>,
     profile: Option<Profile>,
     text: String,
@@ -109,6 +111,46 @@ impl Index {
             text_channels: HashMap::new(),
             references: HashMap::new(),
         }
+    }
+
+    /// An index with these emails as posted ones, for tests that need no more.
+    #[cfg(test)]
+    pub fn for_test<'a>(
+        emails: impl IntoIterator<Item = (&'a EmailId, &'a Pending)>,
+    ) -> Self {
+        let id = "00000000-0000-0000-0000-000000000000";
+        let host = "a.test:7000";
+        let forum = serde_json::from_value(serde_json::json!({
+            "id": id, "host": host, "server_id": id, "title": "", "position": 0,
+            "kind": "forum", "text_channel_id": id,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z",
+        }));
+        let bot = UserRef {
+            name: "bot".into(),
+            host: runelink_types::Host::parse(host).unwrap(),
+        };
+        let mut index = Self::new(bot, forum.unwrap());
+        for (email_id, pending) in emails {
+            index
+                .fingerprints
+                .insert(pending.fingerprint.clone(), email_id.clone());
+            let posted = Posted {
+                thread_id: serde_json::from_value(id.into()).unwrap(),
+                message_ref: MessageRef::new(
+                    index.forum.host.clone(),
+                    serde_json::from_value(id.into()).unwrap(),
+                ),
+                is_starter: true,
+                header_id: pending.email.header_id.clone(),
+                received_at: pending.received_at,
+                hidden_quote: None,
+                profile: None,
+                text: String::new(),
+            };
+            index.emails.insert(email_id.clone(), posted);
+        }
+        index
     }
 
     /// Read what the bot posted in a forum.

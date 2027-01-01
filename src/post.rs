@@ -121,13 +121,15 @@ impl Forum {
         Ok(())
     }
 
-    /// Post new emails, oldest first.
+    /// Post new emails, oldest first. `is_complete` says whether all folders
+    /// were synced, and not only the inbox.
     pub async fn post(
         &mut self,
         mail: &mut Mail,
         connection: &mut Connection,
         folders: &[Folder],
         config: &MailboxConfig,
+        is_complete: bool,
     ) -> Result<(), Error> {
         let locations = mail.locations();
         let mut emails = mail
@@ -155,7 +157,9 @@ impl Forum {
                 // arrive
                 let age = OffsetDateTime::now_utc() - pending.received_at;
                 let must_wait = origin == Origin::Unverified
-                    && (age < SENT_DELAY || mail.may_miss_emails());
+                    && (!is_complete
+                        || age < SENT_DELAY
+                        || mail.may_miss_emails());
                 (!must_wait).then(|| (pending.received_at, id.clone(), origin))
             })
             .collect::<Vec<_>>();
