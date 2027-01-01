@@ -213,7 +213,7 @@ impl Settings {
         for account in &before.accounts {
             if self.find(&account.address).is_none() {
                 changes.push(format!(
-                    "Removed `{}`. Its forum and its password stay until you \
+                    "Removed `{}`. Its forum and its login stay until you \
                      delete them",
                     account.address
                 ));
@@ -391,7 +391,7 @@ mod tests {
         assert_eq!(
             now.changes_since(&before),
             [
-                "Removed `gone@b.c`. Its forum and its password stay until you \
+                "Removed `gone@b.c`. Its forum and its login stay until you \
                  delete them",
                 "`a@b.c`: `history_days` is now `7` (was `90`)",
                 "`a@b.c`: `sent` is now `\"Gesendet\"` (was the default)",

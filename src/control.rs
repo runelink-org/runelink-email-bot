@@ -613,9 +613,8 @@ impl Control {
         for address in self.settings.added_since(before) {
             if let Ok(None) = self.credentials.mailbox(address) {
                 changes.push(format!(
-                    "`{address}` has no password yet. Run `{}` on the bot's \
-                     machine",
-                    status::login_command(address)
+                    "`{address}` isn't logged in yet. {}",
+                    status::login_hint(address)
                 ));
             }
         }

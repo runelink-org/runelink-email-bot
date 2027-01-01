@@ -43,8 +43,8 @@ pub struct Status {
 pub enum State {
     #[default]
     Connecting,
-    /// It has no password yet.
-    NoPassword,
+    /// Nobody logged in to it yet.
+    NoLogin,
     /// Reading the mailbox for the first time since it connected.
     Reading,
     Posting {
@@ -97,12 +97,11 @@ pub fn document<'a>(
 
 impl Status {
     fn list(&self, address: &str) -> String {
-        let login = login_command(address);
         let state = match &self.state {
             State::Connecting => "🟡 Connecting".into(),
-            State::NoPassword => format!(
-                "🔴 **No password yet.** Run `{login}` on the bot's machine"
-            ),
+            State::NoLogin => {
+                format!("🔴 **Not logged in yet.** {}", login_hint(address))
+            }
             State::Reading => "🟡 Reading the mailbox".into(),
             State::Posting { left } => {
                 format!("🟡 Posting emails ({left} left)")
@@ -143,7 +142,12 @@ impl Status {
     }
 }
 
-/// What to run on the bot's machine to set the password of an account.
+/// How to log in to an account for the first time.
+pub fn login_hint(address: &str) -> String {
+    format!("Run `{}` on the bot's machine", login_command(address))
+}
+
+/// What to run on the bot's machine to log in to an account.
 pub fn login_command(address: &str) -> String {
     format!("runelink-email-bot login {address}")
 }
@@ -187,7 +191,7 @@ mod tests {
                 "e@c.d",
                 "e@c.d",
                 Status {
-                    state: State::NoPassword,
+                    state: State::NoLogin,
                     ..Default::default()
                 },
             ),
@@ -215,7 +219,7 @@ mod tests {
              `/delete-missing a_b@c.d 12`\n\
              \n\
              ## e@c.d\n\n\
-             - 🔴 **No password yet.** Run `runelink-email-bot login e@c.d` on \
+             - 🔴 **Not logged in yet.** Run `runelink-email-bot login e@c.d` on \
              the bot's machine\n\
              \n\
              ## f@c.d\n\n\

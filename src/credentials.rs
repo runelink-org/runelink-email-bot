@@ -11,6 +11,8 @@ use std::{
 use runelink_types::{Host, ServerRef};
 use serde::{Deserialize, Serialize};
 
+use crate::microsoft;
+
 /// Another place for the file than in the home folder.
 const PATH_VARIABLE: &str = "RUNELINK_EMAIL_BOT_CREDENTIALS";
 pub const DEFAULT_PORT: u16 = 993;
@@ -54,7 +56,7 @@ pub struct Account {
 
 /// How to connect to a mail server. It is kept along with the password, since
 /// admins of the server could otherwise have that sent to a mail server of
-/// theirs.
+/// theirs. It has either a password or a refresh token.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Login {
@@ -62,7 +64,12 @@ pub struct Login {
     #[serde(default = "default_port")]
     pub port: u16,
     pub username: String,
-    pub password: Secret,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<Secret>,
+    /// For Microsoft accounts, which have no password here. Each use gives a new
+    /// one to keep instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<Secret>,
     /// Connect without TLS, which only works for this machine.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub insecure: bool,
@@ -100,6 +107,19 @@ impl Credentials {
             })
     }
 
+    /// A new file for a test, which has to delete its folder.
+    #[cfg(test)]
+    pub fn for_test(name: &str) -> Self {
+        let id = std::process::id();
+        let folder = format!("runelink-email-bot-test-{id}-{name}");
+        Self(std::env::temp_dir().join(folder).join("credentials.toml"))
+    }
+
+    #[cfg(test)]
+    pub fn delete(&self) {
+        let _ = fs::remove_dir_all(self.0.parent().unwrap());
+    }
+
     /// Fail if the file is there and can't be read.
     pub fn check(&self) -> Result<(), String> {
         self.read().map(drop)
@@ -130,9 +150,7 @@ impl Credentials {
     }
 
     pub fn save_bot(&self, bot: Account) -> Result<(), String> {
-        let mut logins = self.read()?;
-        logins.bot = Some(bot);
-        self.write(&logins)
+        self.update(|logins| logins.bot = Some(bot))
     }
 
     pub fn save_mailbox(
@@ -140,9 +158,51 @@ impl Credentials {
         address: &str,
         login: Login,
     ) -> Result<(), String> {
+        self.update(|logins| {
+            logins.mailboxes.insert(address.into(), login);
+        })
+    }
+
+    /// Save a new login unless someone changed or removed the old one
+    /// meanwhile.
+    pub fn replace_mailbox(
+        &self,
+        address: &str,
+        old: &Login,
+        new: &Login,
+    ) -> Result<(), String> {
+        self.update(|logins| {
+            if let Some(login) = logins.mailboxes.get_mut(address)
+                && login == old
+            {
+                *login = new.clone();
+            }
+        })
+    }
+
+    /// Change the file while nobody else does, such as the `login` command or
+    /// the bot for another mailbox.
+    fn update(&self, change: impl FnOnce(&mut Logins)) -> Result<(), String> {
+        let _lock = self.lock().map_err(|error| self.cannot_write(&error))?;
         let mut logins = self.read()?;
-        logins.mailboxes.insert(address.into(), login);
-        self.write(&logins)
+        change(&mut logins);
+        self.replace(&logins)
+            .map_err(|error| self.cannot_write(&error))
+    }
+
+    /// Wait for a lock, which ends with the returned file. It can't be on the
+    /// file with the logins, since that is replaced.
+    fn lock(&self) -> io::Result<fs::File> {
+        if let Some(folder) = self.0.parent() {
+            fs::create_dir_all(folder)?;
+        }
+        let file = open_private(&self.0.with_extension("toml.lock"))?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    fn cannot_write(&self, error: &io::Error) -> String {
+        format!("can't write {self}: {error}")
     }
 
     fn read(&self) -> Result<Logins, String> {
@@ -156,17 +216,9 @@ impl Credentials {
             .map_err(|error| format!("{self}: {}", describe(&error, &text)))
     }
 
-    fn write(&self, logins: &Logins) -> Result<(), String> {
-        self.replace(logins)
-            .map_err(|error| format!("can't write {self}: {error}"))
-    }
-
     /// Replace the file at once, so that it is never half written.
     fn replace(&self, logins: &Logins) -> io::Result<()> {
         let text = toml::to_string(logins).map_err(io::Error::other)?;
-        if let Some(folder) = self.0.parent() {
-            fs::create_dir_all(folder)?;
-        }
         let new = self.0.with_extension("toml.new");
         // One that is left over may be readable by others
         match fs::remove_file(&new) {
@@ -175,14 +227,7 @@ impl Credentials {
             }
             _ => {}
         }
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&new)?;
+        let mut file = open_private(&new)?;
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
         fs::rename(new, &self.0)
@@ -221,8 +266,23 @@ pub fn provider(address: &str) -> Option<(&'static str, Option<&'static str>)> {
         "icloud.com" | "me.com" | "mac.com" => Some(("imap.mail.me.com", None)),
         "yahoo.com" => Some(("imap.mail.yahoo.com", None)),
         "fastmail.com" | "fastmail.fm" => Some(("imap.fastmail.com", None)),
+        domain if microsoft::has_domain(domain) => {
+            Some((microsoft::MAIL_SERVER, None))
+        }
         _ => None,
     }
+}
+
+/// Open an empty file that only this user can read.
+fn open_private(path: &std::path::Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
 }
 
 fn read_secret(path: &std::path::Path) -> Result<String, String> {
@@ -266,9 +326,7 @@ mod tests {
 
     #[test]
     fn logins_are_kept_where_only_the_bot_can_read_them() {
-        let name = format!("runelink-email-bot-test-{}", std::process::id());
-        let dir = std::env::temp_dir().join(name);
-        let credentials = Credentials(dir.join("new/credentials.toml"));
+        let credentials = Credentials::for_test("logins");
         let bot = |host: &str, insecure| Account {
             host: Host::parse(host).unwrap(),
             token: Secret::new("hunter2".into()),
@@ -281,7 +339,8 @@ mod tests {
             host: host.into(),
             port: 993,
             username: "a".into(),
-            password: Secret::new("hunter\"2".into()),
+            password: Some(Secret::new("hunter\"2".into())),
+            refresh_token: None,
             insecure,
         };
         assert_eq!(credentials.bot(), Ok(None));
@@ -330,6 +389,47 @@ mod tests {
             assert!(error.contains(expected), "{error}");
             assert!(!error.contains("hunter2"), "{error}");
         }
-        fs::remove_dir_all(&dir).unwrap();
+        credentials.delete();
+    }
+
+    #[test]
+    fn saving_at_once_loses_nothing() {
+        let credentials = Credentials::for_test("at-once");
+        let token = |text: String| Login {
+            host: "b.c".into(),
+            port: 993,
+            username: "a".into(),
+            password: None,
+            refresh_token: Some(Secret::new(text)),
+            insecure: false,
+        };
+        std::thread::scope(|scope| {
+            for id in 0..4 {
+                let (credentials, token) = (&credentials, &token);
+                scope.spawn(move || {
+                    let address = format!("{id}@b.c");
+                    let mut old = token("0".into());
+                    credentials.save_mailbox(&address, old.clone()).unwrap();
+                    for count in 1..10 {
+                        let new = token(count.to_string());
+                        credentials
+                            .replace_mailbox(&address, &old, &new)
+                            .unwrap();
+                        old = new;
+                    }
+                });
+            }
+        });
+        for id in 0..4 {
+            let login = credentials.mailbox(&format!("{id}@b.c"));
+            assert_eq!(login, Ok(Some(token("9".into()))));
+        }
+        // What was removed meanwhile stays so
+        let login = token("x".into());
+        credentials
+            .replace_mailbox("x@b.c", &login, &login)
+            .unwrap();
+        assert_eq!(credentials.mailbox("x@b.c"), Ok(None));
+        credentials.delete();
     }
 }

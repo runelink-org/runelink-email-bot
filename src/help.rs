@@ -11,8 +11,8 @@ const COMMANDS: [Command; 5] = [
         usage: "/add <address>",
         summary: "add an email account",
         details: "\
-It gets its own forum, once its password is set. Never send that here. Run \
-`runelink-email-bot login <address>` on the bot's machine instead.
+It gets its own forum once you log in to it. Run `runelink-email-bot login \
+<address>` on the bot's machine for that. Never send a password here.
 
 Example: `/add you@example.com`",
     },
@@ -20,7 +20,7 @@ Example: `/add you@example.com`",
         usage: "/remove <address>",
         summary: "stop syncing an account",
         details: "\
-Its forum and password stay until you delete them. Add it again to go on in the \
+Its forum and login stay until you delete them. Add it again to go on in the \
 same forum, with the default settings.
 
 Example: `/remove you@example.com`",

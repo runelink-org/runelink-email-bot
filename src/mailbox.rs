@@ -18,10 +18,11 @@ use time::{Date, OffsetDateTime};
 
 use crate::{
     control::mailboxes_category,
-    credentials::{Account, Credentials, Login},
+    credentials::{Account, Credentials, Login, Secret},
     host::{Host, HostError, request},
     imap::{Connection, FolderKind, ImapError},
     index::Index,
+    microsoft::{AccessToken, Microsoft},
     post::Forum,
     settings::AccountSettings,
     status::{Shared, State},
@@ -80,6 +81,7 @@ pub async fn keep_syncing(
             config: config.clone(),
             shared: shared.clone(),
             login: Ok(None),
+            access_token: None,
             forum_id: None,
             mail: Mail::default(),
             may_idle: true,
@@ -143,6 +145,8 @@ struct Syncer {
     shared: Arc<Shared>,
     /// What was last read from the credentials.
     login: std::result::Result<Option<Login>, String>,
+    /// The last one of a Microsoft account, with the login it is from.
+    access_token: Option<(Login, AccessToken)>,
     /// Once it was found.
     forum_id: Option<ServerChannelId>,
     mail: Mail,
@@ -201,9 +205,43 @@ impl Syncer {
                 self.shared.set_state(State::Connecting);
                 return Ok(login);
             }
-            self.shared.set_state(State::NoPassword);
+            self.shared.set_state(State::NoLogin);
             tokio::time::sleep(LOGIN_INTERVAL).await;
         }
+    }
+
+    /// The password of a login, or an access token, which is kept until shortly
+    /// before it expires.
+    async fn secret(&mut self, login: &Login) -> Result<Secret> {
+        let refresh_token = match (&login.refresh_token, &login.password) {
+            (Some(refresh_token), _) => refresh_token,
+            (None, Some(password)) => return Ok(password.clone()),
+            (None, None) => {
+                return Err(Error::Setup(
+                    "its login has no password or refresh token".into(),
+                ));
+            }
+        };
+        if let Some((from, token)) = &self.access_token
+            && from == login
+            && token.still_works()
+        {
+            return Ok(token.secret.clone());
+        }
+        let microsoft = Microsoft::new().map_err(Error::Setup)?;
+        let (login, token) = microsoft
+            .refresh(
+                &self.credentials,
+                self.config.address(),
+                login.clone(),
+                refresh_token,
+            )
+            .await?;
+        let secret = token.secret.clone();
+        // What the bot saved itself isn't a change to act on
+        self.login = Ok(Some(login.clone()));
+        self.access_token = Some((login, token));
+        Ok(secret)
     }
 
     /// Sync until the connection to the host ends. Whatever the bot missed
@@ -260,13 +298,19 @@ impl Syncer {
         forum: &mut Forum,
     ) -> Result<Infallible> {
         let login = self.wait_for_login().await?;
+        let secret = self.secret(&login).await?;
         let since = forum.mailbox.synced_since;
         let config = &self.config;
         let mail = &mut self.mail;
         let authserv_id = config.account.authserv_id();
         // Emails can't be missed while nobody looks
         mail.synced_at = None;
-        let mut connection = Connection::open(&login, self.may_idle).await?;
+        let opened = Connection::open(&login, &secret, self.may_idle).await;
+        if let Err(ImapError::Login(_)) = opened {
+            // Asking for a new one shows whether someone ended the login
+            self.access_token = None;
+        }
+        let mut connection = opened?;
         self.shared.set_state(State::Reading);
         let mut is_first = true;
         loop {
