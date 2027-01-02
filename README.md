@@ -29,7 +29,7 @@ Without a terminal, or with `--non-interactive`, `login` never asks. If it had t
 
 ## Use it
 
-The bot has these channels in its server, besides a category called `Mailboxes`, where it makes a forum for each account. You can rename and move all of them.
+The bot has these channels in its server, besides a category called `Mailboxes`, where it makes a forum for each account. You can rename and move all of them, but the bot puts forums of accounts back if they leave that category. They have the same order as the accounts in `settings`, and changing one changes the other. If they differ when the bot starts, the settings count.
 
 - **`settings`** is a document with the accounts as JSON, and nothing else. Admins can edit it, or use commands instead. The bot follows changes within seconds, and says in `commands` what changed, or why it can't use them. In that case, it goes on with the last settings that worked, and saves those in a document called `settings backup`, which goes away once the settings work again. Settings that only broke while the bot was off have no backup, so it waits until they are fixed.
 - **`status`** is a document that shows how syncing each account goes, such as whether it has a password yet, when it was last checked, and why it stopped.

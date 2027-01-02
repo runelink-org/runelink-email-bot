@@ -10,8 +10,8 @@ use runelink_client::ws::HostErrorKind;
 use runelink_types::{
     ClientWsReply, ClientWsRequest, ClientWsUpdate, Message, MessagePageQuery,
     NewMessage, NewServerChannel, ServerChannel, ServerChannelId,
-    ServerChannelKind, ServerChannelRef, ServerChannelUpdate, ServerRole,
-    ServerVisibility, TextChannelRef, UserRef,
+    ServerChannelKind, ServerChannelMove, ServerChannelRef,
+    ServerChannelUpdate, ServerRole, ServerVisibility, TextChannelRef, UserRef,
     document::{Document, DocumentUpdate},
     metadata::Metadata,
 };
@@ -28,7 +28,7 @@ use crate::{
     },
     mailbox::{Error, MailboxConfig, keep_syncing},
     parse,
-    settings::{Settings, clean_address},
+    settings::{Settings, clean_address, reorder},
     status::{self, Shared},
 };
 
@@ -48,7 +48,7 @@ const SETTINGS: &str = "settings";
 const BACKUP: &str = "settings backup";
 const STATUS: &str = "status";
 const COMMANDS: &str = "commands";
-/// The category that new forums are made in.
+/// The category for the forums of accounts.
 const MAILBOXES: &str = "Mailboxes";
 
 /// An account whose emails are synced, until this is dropped.
@@ -68,6 +68,10 @@ pub struct Control {
     problem: Option<String>,
     /// Which version of the document was read last.
     read_version: Option<OffsetDateTime>,
+    /// The channels in the category for forums in the order they had last,
+    /// which tells whether someone moved one. Those whose place isn't known
+    /// are missing.
+    last_order: Vec<ServerChannelId>,
     running: HashMap<String, Running>,
 }
 
@@ -95,6 +99,7 @@ impl Control {
             last_body: None,
             problem: None,
             read_version: None,
+            last_order: Vec::new(),
             running: HashMap::new(),
         }
     }
@@ -299,7 +304,7 @@ impl Control {
                 if channel.server_id == self.account.server.id
                     && email_value(&channel, "address").is_some() =>
             {
-                self.sync_titles(host, channels).await
+                self.sync_forums(host, channels).await
             }
             ClientWsUpdate::ChannelDeleted { channel_id, .. }
                 if is_gone(channel_id) =>
@@ -343,7 +348,22 @@ impl Control {
             let text = result.unwrap_or_else(|problem| problem);
             send(host, &channels.commands, None, text).await?;
         }
-        self.sync_titles(host, channels).await
+        self.sync_forums(host, channels).await
+    }
+
+    /// Keep the names and the order of forums the same as in the settings,
+    /// whichever of the two someone changed.
+    async fn sync_forums(
+        &mut self,
+        host: &Host,
+        channels: &mut Channels,
+    ) -> Result<(), Error> {
+        if self.problem.is_some() {
+            return Ok(());
+        }
+        let server = host.admin_server(&self.account.server).await?;
+        self.sync_titles(host, channels, &server.channels).await?;
+        self.sync_order(host, channels, &server.channels).await
     }
 
     /// Put the names that people gave forums in the settings, and name the
@@ -353,22 +373,11 @@ impl Control {
         &mut self,
         host: &Host,
         channels: &mut Channels,
+        all: &[ServerChannel],
     ) -> Result<(), Error> {
-        if self.problem.is_some() {
-            return Ok(());
-        }
-        let server = host.admin_server(&self.account.server).await?;
         for account in self.settings.accounts.clone() {
             let address = &*account.address;
-            let forum = server
-                .channels
-                .iter()
-                .filter(|it| {
-                    it.is_forum() && email_value(it, "address") == Some(address)
-                })
-                // The same that its emails are posted in
-                .min_by_key(|it| it.created_at);
-            let Some(forum) = forum else {
+            let Some(forum) = find_forum(all, address) else {
                 continue;
             };
             let last = email_value(forum, "title").unwrap_or(address);
@@ -398,6 +407,102 @@ impl Control {
             if forum.title != title || last != title {
                 rename_forum(host, forum, title).await?;
             }
+        }
+        Ok(())
+    }
+
+    /// Put accounts in the order that people gave their forums. Otherwise, move
+    /// the forums to the order of the settings, and back into their category.
+    async fn sync_order(
+        &mut self,
+        host: &Host,
+        channels: &mut Channels,
+        all: &[ServerChannel],
+    ) -> Result<(), Error> {
+        // It is made again when the bot signs in
+        let category = mailboxes_category(all).ok_or_else(|| {
+            Error::Setup("the category for forums was deleted".into())
+        })?;
+        let mut inside = all
+            .iter()
+            .filter(|it| it.parent_channel_id == Some(category))
+            .collect::<Vec<_>>();
+        inside.sort_by_key(|it| (it.position, it.id.as_uuid()));
+        // Where the settings have the account whose emails a forum is for
+        let rank = |settings: &Settings, channel: &ServerChannel| {
+            let address = email_value(channel, "address")?;
+            let is_used = find_forum(all, address)?.id == channel.id;
+            let mut accounts = settings.accounts.iter();
+            accounts.position(|it| is_used && it.address == address)
+        };
+
+        // New forums are where the host put them, and not where someone did
+        let last = |it: &&ServerChannel| {
+            self.last_order.iter().position(|id| *id == it.id)
+        };
+        let mut known = inside.clone();
+        known.retain(|it| {
+            last(it).is_some() && rank(&self.settings, it).is_some()
+        });
+        if !known.is_sorted_by_key(last)
+            && !known.is_sorted_by_key(|it| rank(&self.settings, it))
+        {
+            let set = |it: &mut Settings| {
+                reorder(&mut it.accounts, |account| {
+                    let address = Some(&*account.address);
+                    known
+                        .iter()
+                        .position(|it| email_value(it, "address") == address)
+                });
+                Ok(())
+            };
+            match self.change(host, channels, set).await? {
+                Ok(changes) => {
+                    send(host, &channels.commands, None, changes).await?;
+                }
+                // This is tried again once the document changes
+                Err(problem) => {
+                    log::warn!("Can't save the order of forums: {problem}");
+                    return Ok(());
+                }
+            }
+        }
+
+        let mut target = inside.clone();
+        for channel in all {
+            if channel.parent_channel_id != Some(category)
+                && rank(&self.settings, channel).is_some()
+            {
+                // Before the next one that was after it
+                let mut after =
+                    self.last_order.iter().skip_while(|id| **id != channel.id);
+                let index = after
+                    .find_map(|id| target.iter().position(|it| it.id == *id));
+                target.insert(index.unwrap_or(target.len()), channel);
+            }
+        }
+        reorder(&mut target, |it| rank(&self.settings, it));
+        // If this fails halfway, the settings count for the others afterwards
+        self.last_order.clear();
+        for channel in target {
+            let index = self.last_order.len();
+            if inside.get(index).is_none_or(|it| it.id != channel.id) {
+                if !move_channel(host, channel, category, index).await? {
+                    continue;
+                }
+                inside.retain(|it| it.id != channel.id);
+                inside.insert(index, channel);
+                if channel.parent_channel_id != Some(category)
+                    && let Some(address) = email_value(channel, "address")
+                {
+                    let text = format!(
+                        "The forum of `{address}` has to stay in its \
+                         category, so it was moved back"
+                    );
+                    send(host, &channels.commands, None, text).await?;
+                }
+            }
+            self.last_order.push(channel.id);
         }
         Ok(())
     }
@@ -724,7 +829,6 @@ impl Control {
     }
 }
 
-/// A text that the bot put in a channel's metadata.
 /// The category for forums, unless it was deleted since the bot started.
 pub fn mailboxes_category(
     channels: &[ServerChannel],
@@ -738,6 +842,20 @@ pub fn mailboxes_category(
         .map(|channel| channel.id)
 }
 
+/// The forum that the emails of an account are posted in.
+fn find_forum<'a>(
+    channels: &'a [ServerChannel],
+    address: &str,
+) -> Option<&'a ServerChannel> {
+    channels
+        .iter()
+        .filter(|it| {
+            it.is_forum() && email_value(it, "address") == Some(address)
+        })
+        .min_by_key(|it| it.created_at)
+}
+
+/// A text that the bot put in a channel's metadata.
 fn email_value<'a>(channel: &'a ServerChannel, key: &str) -> Option<&'a str> {
     channel.metadata.as_ref()?.get("email")?.get(key)?.as_str()
 }
@@ -772,6 +890,34 @@ async fn rename_forum(
             Ok(())
         }
         renamed => renamed,
+    }
+}
+
+/// Move a channel to an index in a category, unless the host refuses it.
+async fn move_channel(
+    host: &Host,
+    channel: &ServerChannel,
+    category: ServerChannelId,
+    index: usize,
+) -> HostResult<bool> {
+    let moved = request!(
+        host,
+        ClientWsRequest::ChannelsMove {
+            channel_ref: channel.to_ref(),
+            channel_move: ServerChannelMove {
+                parent_channel_id: Some(category),
+                index: index.try_into().unwrap_or(u32::MAX),
+            },
+        },
+        ClientWsReply::ChannelsMove(_) => ()
+    );
+    match moved {
+        // Such as if it was deleted meanwhile
+        Err(error) if error.refusal().is_some() => {
+            log::warn!("Can't move a channel: {error}");
+            Ok(false)
+        }
+        moved => moved.map(|()| true),
     }
 }
 
