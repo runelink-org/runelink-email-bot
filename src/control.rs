@@ -571,7 +571,8 @@ impl Control {
     ) -> Result<(), Error> {
         let accounts = self.settings.accounts.iter().filter_map(|account| {
             let running = self.running.get(&account.address)?;
-            Some((&*account.address, running.shared.status().clone()))
+            let status = running.shared.status().clone();
+            Some((&*account.address, account.title(), status))
         });
         let now = OffsetDateTime::now_utc();
         let body = status::document(now, self.problem.as_deref(), accounts);

@@ -58,11 +58,11 @@ pub enum State {
 }
 
 /// The text of the status document. `problem` is why the settings aren't used
-/// as they are.
+/// as they are. Each account has its address, its title, and its status.
 pub fn document<'a>(
     now: OffsetDateTime,
     problem: Option<&str>,
-    accounts: impl Iterator<Item = (&'a str, Status)>,
+    accounts: impl Iterator<Item = (&'a str, &'a str, Status)>,
 ) -> String {
     let mut text = format!(
         "Updated {}. The bot updates this every minute, so if that is longer \
@@ -76,9 +76,14 @@ pub fn document<'a>(
         ));
     }
     let mut is_empty = true;
-    for (address, status) in accounts {
+    for (address, title, status) in accounts {
         is_empty = false;
-        text.push_str(&format!("\n## {}\n\n", markdown::escape(address)));
+        text.push_str(&format!("\n## {}", markdown::escape(address)));
+        // The title is the address if the account has none.
+        if title != address {
+            text.push_str(&format!(" ({})", markdown::escape(title)));
+        }
+        text.push_str("\n\n");
         text.push_str(&status.list(address));
     }
     if is_empty && problem.is_none() {
@@ -168,6 +173,7 @@ mod tests {
         let accounts = [
             (
                 "a_b@c.d",
+                "My *work*",
                 Status {
                     state: State::InSync,
                     checked_at: Some(now),
@@ -179,12 +185,14 @@ mod tests {
             ),
             (
                 "e@c.d",
+                "e@c.d",
                 Status {
                     state: State::NoPassword,
                     ..Default::default()
                 },
             ),
             (
+                "f@c.d",
                 "f@c.d",
                 Status {
                     state: State::Failed {
@@ -198,7 +206,7 @@ mod tests {
         let text = document(now, None, accounts.into_iter());
         assert_eq!(
             text.split_once("\n\n").unwrap().1,
-            "## a_b@c.d\n\n\
+            "## a_b@c.d (My \\*work\\*)\n\n\
              - 🟢 In sync\n\
              - Last checked: 1970-01-01 00:00 UTC\n\
              - Emails: 3, in posts: 2\n\
