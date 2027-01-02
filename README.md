@@ -16,7 +16,7 @@ A bot that posts the emails of your mailboxes in forums of a private [Runelink](
 
 Only run one bot for each server and each mailbox.
 
-Gmail, iCloud, Yahoo, and Fastmail need an app password, and the bot knows their mail servers. For others, it looks up what the domain says its mail server is, and shows you that before it asks for the password. If it finds nothing, or you say no, it asks for the server. Microsoft only allows OAuth, which isn't supported yet.
+Gmail, Google Workspace, iCloud, Yahoo, and Fastmail need an app password, and the bot knows their mail servers. For other domains, it looks up what they say their mail server is, or whether Google receives their email, and shows you what it found before it asks for the password. If it finds nothing, or you say no, it asks for the server. Microsoft only allows OAuth, which isn't supported yet.
 
 Scripts and agents use flags, with the token or password on stdin, so that it isn't in the command:
 

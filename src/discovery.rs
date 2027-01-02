@@ -5,17 +5,22 @@
 use std::{future::ready, pin::pin, time::Duration};
 
 use domain::{
-    base::{Name, RelativeName},
+    base::{Name, RelativeName, Rtype},
+    rdata::Mx,
     resolv::{StubResolver, stub::conf::ResolvConf},
 };
 use futures_util::{StreamExt, stream};
 use reqwest::Client;
 use tokio_rustls::rustls::pki_types::ServerName;
 
+use crate::credentials::DEFAULT_PORT;
+
 /// How long DNS may take, and then all files together. The system waits 5
 /// seconds for a DNS server before it asks the next one.
 const TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_FILE_BYTES: usize = 64 * 1024;
+/// Where domains at Google Workspace receive their email.
+const GOOGLE_DOMAINS: [&str; 2] = [".google.com", ".googlemail.com"];
 
 /// Where to log in to a mailbox with TLS.
 #[derive(Debug, PartialEq)]
@@ -82,10 +87,26 @@ async fn from_dns(
     let name = domain.parse::<Name<Vec<u8>>>().ok()?;
     let resolver = StubResolver::from_conf(dns);
     // Without records, this gives the domain with this port, which isn't valid
-    let found = resolver.lookup_srv(service, name, 0).await.ok()??;
-    found.into_srvs().find_map(|record| {
-        let host = record.target().to_string();
-        MailServer::checked(&host, record.port(), address.into())
+    let found = resolver.lookup_srv(service, &name, 0).await;
+    let server = found.ok().flatten().and_then(|found| {
+        found.into_srvs().find_map(|record| {
+            let host = record.target().to_string();
+            MailServer::checked(&host, record.port(), address.into())
+        })
+    });
+    if server.is_some() {
+        return server;
+    }
+    let found = resolver.query((name, Rtype::MX)).await.ok()?;
+    let mut records = found.answer().ok()?.limit_to::<Mx<_>>().flatten();
+    let is_google = records.any(|record| {
+        let host = record.data().exchange().to_string().to_lowercase();
+        GOOGLE_DOMAINS.iter().any(|domain| host.ends_with(domain))
+    });
+    is_google.then(|| MailServer {
+        host: "imap.gmail.com".into(),
+        port: DEFAULT_PORT,
+        username: address.into(),
     })
 }
 
@@ -154,7 +175,7 @@ mod tests {
     use std::net::SocketAddr;
 
     use domain::{
-        base::{Message, MessageBuilder, Rtype, iana::Rcode},
+        base::{Message, MessageBuilder, iana::Rcode},
         rdata::Srv,
         resolv::stub::conf::{ServerConf, Transport},
     };
@@ -278,8 +299,10 @@ mod tests {
 
     type Record = Srv<Name<Vec<u8>>>;
 
-    /// Settings for a DNS server that has these records for every question.
-    async fn dns(records: Vec<Record>) -> ResolvConf {
+    /// Settings for a DNS server with these records for the mail server, and
+    /// this host for incoming email.
+    async fn dns(records: Vec<Record>, mx: &str) -> ResolvConf {
+        let mx = Mx::new(0, mx.parse::<Name<Vec<u8>>>().unwrap());
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let address = socket.local_addr().unwrap();
         let mut conf = ResolvConf::new();
@@ -292,14 +315,20 @@ mod tests {
                     socket.recv_from(&mut buffer).await.unwrap();
                 let query = Message::from_octets(&buffer[..length]).unwrap();
                 let question = query.sole_question().unwrap();
-                assert_eq!(question.qtype(), Rtype::SRV);
                 let name = question.qname();
-                assert_eq!(name.to_string(), "_imaps._tcp.example.com");
                 let mut answer = MessageBuilder::new_vec()
                     .start_answer(&query, Rcode::NOERROR)
                     .unwrap();
-                for record in &records {
-                    answer.push((name, 60, record.clone())).unwrap();
+                match (question.qtype(), &*name.to_string()) {
+                    (Rtype::SRV, "_imaps._tcp.example.com") => {
+                        for record in &records {
+                            answer.push((name, 60, record.clone())).unwrap();
+                        }
+                    }
+                    (Rtype::MX, "example.com") => {
+                        answer.push((name, 60, mx.clone())).unwrap();
+                    }
+                    other => panic!("{other:?}"),
                 }
                 socket.send_to(&answer.finish(), from).await.unwrap();
             }
@@ -316,12 +345,24 @@ mod tests {
         let b = record(20, 993, "b.example.com.");
         let no_port = record(0, 0, "no-port.example.com.");
         let not_offered = record(0, 0, ".");
-        for (records, expected) in [
-            (vec![b, no_port, a], server("a.example.com", 1993, ADDRESS)),
-            (vec![not_offered], None),
-            (vec![], None),
+        let other = "mx.example.com.";
+        let google = "ASPMX.L.Google.com.";
+        let at_google = || server("imap.gmail.com", 993, ADDRESS);
+        for (records, mx, expected) in [
+            (
+                vec![b, no_port, a],
+                google,
+                server("a.example.com", 1993, ADDRESS),
+            ),
+            (vec![not_offered], other, None),
+            (vec![], other, None),
+            (vec![], "google.com.example.com.", None),
+            (vec![], "notgoogle.com.", None),
+            (vec![], google, at_google()),
+            (vec![], "aspmx2.googlemail.com.", at_google()),
         ] {
-            let found = from_dns(dns(records).await, "example.com", ADDRESS);
+            let dns = dns(records, mx).await;
+            let found = from_dns(dns, "example.com", ADDRESS);
             assert_eq!(found.await, expected);
         }
     }
@@ -358,7 +399,8 @@ mod tests {
                 .resolve("example.com", well_known)
                 .build()
                 .unwrap();
-            find_with(ADDRESS, dns(records).await, &client).await
+            let dns = dns(records, "mx.example.com.").await;
+            find_with(ADDRESS, dns, &client).await
         };
         let a = file(&usable("a.example.com", "%EMAILADDRESS%"));
         let b = file(&usable("b.example.com", "%EMAILADDRESS%"));
