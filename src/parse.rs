@@ -2,11 +2,11 @@
 //! be malformed on purpose, so nothing here may fail or panic.
 
 use std::{
-    ops::Range,
+    borrow::Cow,
     time::{Duration, Instant},
 };
 
-use mail_parser::{MessageParser, MessagePart, PartKind};
+use mail_parser::{Charset, MessageParser, MessagePart, PartKind};
 use runelink_types::{
     asset::{
         DEFAULT_CONTENT_TYPE, MAX_ASSET_NAME_BYTES, NewAsset, is_file_name,
@@ -19,13 +19,13 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     host::MAX_MESSAGE_CHARS,
-    html::{self, Text},
-    markdown, sender,
+    html,
+    markdown::{self, Markdown},
+    sender,
 };
 
-/// Follows a text that isn't complete. Senders can't write it like this, since
-/// what they write is escaped.
-const MISSING_TEXT: &str = "\n\n*Some of this email's text is missing.*";
+/// Follows a text that isn't complete. Senders can't underline text themselves.
+const MISSING_TEXT: &str = "\n\n__Some of this email's text is missing.__";
 /// Longer texts are cut off, to fit in a message with what the bot adds.
 const MAX_BODY_CHARS: usize =
     MAX_MESSAGE_CHARS - sender::MAX_ADDED_CHARS - MISSING_TEXT.len();
@@ -64,6 +64,8 @@ pub struct Email {
     pub from: Address,
     /// Its text as Markdown.
     pub body: String,
+    /// A hash of the text and HTML that `body` is made from.
+    content_hash: [u8; 32],
     /// How many attachments are in what was read of it.
     pub attachment_count: usize,
     /// A hash of their content, unless only the start of the email was read.
@@ -268,6 +270,7 @@ pub fn parse(raw: &[u8], is_cut_off: bool, authserv_id: Option<&str>) -> Email {
         subject,
         from,
         body,
+        content_hash: hash_content(&message),
         attachment_count: attachments.len(),
         attachments_hash,
         is_cut_off,
@@ -407,123 +410,151 @@ fn file_name(name: Option<&str>, content_type: &str) -> String {
     }
 }
 
-/// The text of an email, and whether some of it was left out, such as if `is_cut_off`
-/// says that it goes on after what was read.
+/// The text of an email as Markdown, and whether some of it was left out, such
+/// as if `is_cut_off` says that it goes on after what was read.
 fn body(message: &mail_parser::Message, is_cut_off: bool) -> (String, bool) {
-    let is_too_long =
-        |text: &str| to_markdown(text).chars().count() > MAX_BODY_CHARS;
-    let mut found = text(message, false);
-    if !found.is_all || is_too_long(&found.text) {
-        // Links may leave no room for the text
-        found = text(message, true);
+    let read = |parts: &[MessagePart], link_room| {
+        read_text(parts, link_room, |part| is_whole(part, message, is_cut_off))
+    };
+    // Its HTML shows more than its plain text, but may be too long
+    let html = message.html_body().collect::<Vec<_>>();
+    let mut found = read(&html, usize::MAX);
+    if found.is_full {
+        // Links only get the room that the text leaves
+        found = read(&html, 0);
+        let room = MAX_BODY_CHARS - found.text.chars().count();
+        let longer = read(&html, room);
+        if !longer.is_full {
+            found = longer;
+        }
     }
-    let Text {
-        text,
-        links,
-        is_all,
-    } = found;
-    let mut end = text.len();
-    if is_too_long(&text) {
-        let ends = text.char_indices().map(|(at, _)| at);
-        let ends = ends.take(MAX_BODY_CHARS + 1).collect::<Vec<_>>();
-        let fitting = ends.partition_point(|end| !is_too_long(&text[..*end]));
-        end = ends[..fitting].last().copied().unwrap_or(0);
-    } else if is_all && !is_cut_off {
-        return (to_markdown(&text), false);
+    if !found.has_text || !found.is_all {
+        let mut plain = message.text_body().collect::<Vec<_>>();
+        if plain.iter().all(|it| matches!(it.kind(), PartKind::Html)) {
+            // It is the same HTML
+            plain.clear();
+        }
+        let plain = read(&plain, usize::MAX);
+        // Some only say to open the HTML
+        let is_similar = plain.text.len() >= found.text.len() / 2;
+        if plain.has_text && (!found.has_text || plain.is_all && is_similar) {
+            found = plain;
+        }
     }
-    end = end_before_link(&text, &links, end);
-    let text = to_markdown(&text[..end]) + MISSING_TEXT;
+    if found.is_all && !is_cut_off {
+        return (found.text, false);
+    }
+    let text = found.text + MISSING_TEXT;
     (text.trim_start().into(), true)
 }
 
-/// Where a text that goes on after `end` can end, without a part of a link, or
-/// its text without where it leads.
-fn end_before_link(
-    text: &str,
-    links: &[Range<usize>],
-    mut end: usize,
-) -> usize {
-    for link in links.iter().rev() {
-        if link.start >= end {
+fn read_text(
+    parts: &[MessagePart],
+    link_room: usize,
+    is_whole: impl Fn(&MessagePart) -> bool,
+) -> Markdown {
+    let deadline = Instant::now() + MAX_HTML_TIME;
+    let mut all = Markdown {
+        is_all: true,
+        ..Default::default()
+    };
+    for part in parts {
+        let is_whole = is_whole(part);
+        let space = if all.text.is_empty() { "" } else { "\n\n" };
+        let used = all.text.chars().count() + space.len();
+        let room = MAX_BODY_CHARS.saturating_sub(used);
+        let found = if let Some(html) = html_of(part) {
+            html::to_markdown(&html, deadline, room, link_room, !is_whole)
+        } else if let Some(text) = part.text() {
+            let start = markdown::without_last_link(&text);
+            to_markdown(if is_whole { &text } else { start }, room)
+        } else {
             continue;
+        };
+        all.has_text |= found.has_text;
+        all.is_all &= found.is_all && is_whole;
+        all.is_full |= found.is_full;
+        if !found.text.is_empty() {
+            all.text.push_str(space);
+            all.text.push_str(&found.text);
         }
-        let before_word = without_last_link(&text[..end]).len();
-        if link.end == end {
-            return end;
-        }
-        if link.end <= before_word {
+        if !all.is_all {
             break;
         }
-        end = link.start;
     }
-    without_last_link(&text[..end]).len()
+    all
 }
 
-/// Leave out a link at the end of a text that goes on, since a part of it can
-/// lead somewhere else.
-fn without_last_link(text: &str) -> &str {
-    let before = text.trim_end_matches(|c: char| !c.is_whitespace());
-    if text[before.len()..].contains(['.', ':', '@']) {
-        before
-    } else {
-        text
+/// The HTML of a part. Some only say in there what its charset is.
+fn html_of<'a>(part: &MessagePart<'a>) -> Option<Cow<'a, str>> {
+    let html = part.html_utf8()?;
+    let is_named = part
+        .content_type()
+        .is_some_and(|it| it.attribute("charset").is_some());
+    // The last character may only be cut off
+    let is_read = !html.trim_end_matches('\u{fffd}').contains('\u{fffd}');
+    if is_named || is_read {
+        return Some(html);
     }
+    let content = part.decoded();
+    let text = String::from_utf8_lossy(&content).to_lowercase();
+    let charset = text.split_once("charset=").and_then(|(_, rest)| {
+        let name = rest.trim_start_matches(['"', '\'']);
+        let end = name.find(['"', '\'', ' ', ';', '/', '>'])?;
+        // The name itself couldn't be read in the others
+        let name = Some(&name[..end]).filter(|it| !it.starts_with("utf-16"))?;
+        Charset::from_label(name.as_bytes())
+    });
+    Some(charset.map_or(html, |it| it.decode(&content).into_owned().into()))
 }
 
-fn to_markdown(text: &str) -> String {
-    markdown::escape(&clean_text(text))
-}
-
-/// The text of an email, before [`to_markdown`].
-fn text(message: &mail_parser::Message, shorten_links: bool) -> Text {
-    let deadline = Instant::now() + MAX_HTML_TIME;
-    let mut is_all = true;
-    let mut join = |parts: Vec<mail_parser::MessagePart>| {
-        let mut all = Text::default();
-        for part in parts {
-            if all.text.len() >= html::MAX_TEXT_BYTES {
-                is_all = false;
-                break;
-            }
-            let found = match part.kind() {
-                PartKind::Text => part.text().map(|text| Text {
-                    text: text.into_owned(),
-                    links: Vec::new(),
-                    is_all: true,
-                }),
-                PartKind::Html => part
-                    .html_utf8()
-                    .map(|html| html::to_text(&html, deadline, shorten_links)),
-                _ => None,
-            };
-            if let Some(found) = found {
-                if !all.text.is_empty() {
-                    all.text.push_str("\n\n");
-                }
-                let start = all.text.len();
-                all.text.push_str(&found.text);
-                let links = found.links.into_iter();
-                all.links.extend(
-                    links.map(|link| start + link.start..start + link.end),
-                );
-                is_all &= found.is_all;
-            }
-        }
-        all
+/// Hash the text and HTML of an email, with all that decides how they show.
+fn hash_content(message: &mail_parser::Message) -> [u8; 32] {
+    let hash_part = |part: MessagePart| {
+        let kind = format!("{:?}", part.kind());
+        let text = html_of(&part).or(part.text()).unwrap_or_default();
+        // Copies can differ in line breaks, and have more of them at the end
+        let text = text.replace("\r\n", "\n");
+        hash([&kind, text.trim_end_matches('\n')])
     };
-    // Some senders leave the plain text empty
-    let mut found = join(message.text_body().collect());
-    if clean_text(&found.text).is_empty() {
-        found = join(message.html_body().collect());
+    let text = message.text_body().filter(MessagePart::is_text);
+    let html = message.html_body().filter(MessagePart::is_text);
+    hash([hash(text.map(hash_part)), hash(html.map(hash_part))])
+}
+
+/// Plain text as Markdown, up to `max_chars`.
+fn to_markdown(text: &str, max_chars: usize) -> Markdown {
+    let text = clean_text(text);
+    let escaped = markdown::escape(&text);
+    let has_text = markdown::has_text(&text);
+    if escaped.chars().count() <= max_chars {
+        return Markdown {
+            text: escaped,
+            has_text,
+            is_all: true,
+            is_full: false,
+        };
     }
-    Text { is_all, ..found }
+    let ends = text.char_indices().map(|(at, _)| at).take(max_chars + 1);
+    let ends = ends.collect::<Vec<_>>();
+    let fitting = ends.partition_point(|end| {
+        markdown::escape(&text[..*end]).chars().count() <= max_chars
+    });
+    let end = ends[..fitting].last().copied().unwrap_or(0);
+    let text = markdown::without_last_link(&text[..end]).trim_end();
+    Markdown {
+        text: markdown::escape(text),
+        has_text,
+        is_all: false,
+        is_full: true,
+    }
 }
 
 /// The start of a text that is longer than `max_chars`, which it fits in.
 fn cut_off(text: &str, max_chars: usize) -> Option<String> {
     text.char_indices().nth(max_chars)?;
     let (end, _) = text.char_indices().nth(max_chars - 1)?;
-    Some(format!("{}…", without_last_link(&text[..end])))
+    Some(format!("{}…", markdown::without_last_link(&text[..end])))
 }
 
 /// Normalize line breaks and spaces, and drop what the database can't store
@@ -534,7 +565,9 @@ fn clean_text(text: &str) -> String {
     for line in text.replace("\r\n", "\n").split(['\n', '\r']) {
         let line = line
             .chars()
-            .filter(|c| *c == '\t' || !c.is_control() && !is_invisible(*c))
+            .filter(|c| {
+                *c == '\t' || !c.is_control() && !markdown::is_invisible(*c)
+            })
             .collect::<String>();
         let line = line.trim_end();
         if line.is_empty() {
@@ -550,37 +583,11 @@ fn clean_text(text: &str) -> String {
     cleaned
 }
 
-/// Characters that emails use to pad their previews, or that could hide or
-/// reorder text.
-fn is_invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{ad}'
-            | '\u{34f}'
-            | '\u{61c}'
-            | '\u{115f}'
-            | '\u{1160}'
-            | '\u{180e}'
-            | '\u{200b}'
-            | '\u{200e}'
-            | '\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}'
-            | '\u{3164}'
-            | '\u{feff}'
-            | '\u{ffa0}'
-            // Tags, which can spell out instructions that only agents read
-            | '\u{e0000}'..='\u{e007f}'
-            // Variation selectors, which can do the same
-            | '\u{e0100}'..='\u{e01ef}'
-    )
-}
-
 /// One line of text, such as a subject.
 pub fn clean_line(text: &str, max_chars: usize) -> String {
     let words = text
         .split(|c: char| c.is_whitespace() || c.is_control())
-        .map(|word| word.replace(is_invisible, ""))
+        .map(|word| word.replace(markdown::is_invisible, ""))
         .filter(|word| !word.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
@@ -721,15 +728,20 @@ fn without_prefix(subject: &str) -> Option<&str> {
 /// list, but not if a forgery changes anything that people see. Without a
 /// `Message-ID`, or if the email is too large to compare, only its `fingerprint`
 /// can tell.
+///
+/// This uses what the body is made from instead of the body itself. Otherwise,
+/// any change to how that is made would give emails another ID, and the bot would
+/// post their other copies again.
 pub fn id(email: &Email, fingerprint: &[u8; 32]) -> String {
     if email.header_id.is_none() {
         return hex(fingerprint);
     }
     let mut metadata = email.metadata.clone();
     metadata.remove("dmarc");
+    metadata.remove("truncated");
     let references = json!(email.references).to_string();
     hex(&hash([
-        email.body.as_bytes(),
+        &email.content_hash,
         references.as_bytes(),
         json!(metadata).to_string().as_bytes(),
         email.attachments_hash.as_ref().unwrap_or(fingerprint),
@@ -791,9 +803,14 @@ pub fn known_quote(body: &str, others: &[String]) -> Option<(usize, usize)> {
                 line.trim_start_matches(['>', ' ']).split_whitespace()
             })
             .map(|word| {
-                word.strip_prefix("\\#")
-                    .map_or(word.into(), |it| format!("#{it}"))
+                // Plain text that quotes Markdown has no marks of styles
+                let word = word.replace("\\*", "\0").replace('*', "");
+                match word.strip_prefix("\\#") {
+                    Some(rest) => format!("#{rest}"),
+                    None => word,
+                }
             })
+            .filter(|word| !word.is_empty())
             .collect::<Vec<_>>()
     };
     let others = others.iter().map(|it| words(it)).collect::<Vec<_>>();
@@ -873,6 +890,93 @@ mod tests {
     }
 
     #[test]
+    fn ids_come_from_the_content() {
+        let hash = |html: &str| {
+            let raw = format!(
+                "From: me@a.com\nMessage-ID: <1@a>\nSubject: a\n\
+                 MIME-Version: 1.0\n\
+                 Content-Type: multipart/alternative; boundary=b\n\n\
+                 --b\nContent-Type: text/plain\n\nSee you\n\
+                 --b\nContent-Type: text/html\n\n{html}\n--b--\n"
+            );
+            id(&parse_text(&raw), &[0; 32])
+        };
+        let email = hash("<p>See <b>you</b>");
+        // If this changes, bots post copies of emails again
+        assert_eq!(
+            email,
+            "950eb60834f9e00cec9180316b213cb97a3bd6ceea9332813366b041a61e5d3d"
+        );
+        assert_eq!(email, hash("<p>See <b>you</b>\n"));
+        // It can be in a link
+        assert_ne!(
+            hash("<a href='//a.b/c\nd'>"),
+            hash("<a href='//a.b/c \nd'>")
+        );
+        // Even if both show the same
+        assert_ne!(email, hash("<p>See <strong>you</strong>"));
+    }
+
+    #[test]
+    fn the_same_content_in_other_parts_has_another_id() {
+        let part = |kind: &str, content: &str| {
+            format!("Content-Type: {kind}\n\n{content}\n")
+        };
+        let parts = |kind: &str, boundary: &str, parts: &[&str]| {
+            let parts = parts.iter().map(|it| format!("--{boundary}\n{it}"));
+            let parts = parts.collect::<String>();
+            let kind = format!("multipart/{kind}; boundary={boundary}");
+            part(&kind, &format!("{parts}--{boundary}--"))
+        };
+        let hash = |content: &str| {
+            let raw =
+                format!("Message-ID: <1@a>\nMIME-Version: 1.0\n{content}");
+            id(&parse_text(&raw), &[0; 32])
+        };
+        let plain = |content: &str| part("text/plain", content);
+        let html = |content: &str| part("text/html", content);
+        let encoded = |charset, encoding, content: &str| {
+            let encoding = format!("Content-Transfer-Encoding: {encoding}");
+            let kind = format!("text/plain; charset={charset}\n{encoding}");
+            part(&kind, content)
+        };
+        for (real, forged) in [
+            (html("a"), plain("a")),
+            (html("a"), part("text/html; charset=utf-16le", "a")),
+            // These end in the bytes of line breaks
+            (
+                encoded("utf-16be", "base64", "Tgo="),
+                encoded("utf-16be", "base64", "Tg0="),
+            ),
+            (
+                parts("mixed", "x", &[&plain("a"), &plain("b")]),
+                parts(
+                    "alternative",
+                    "x",
+                    &[
+                        &parts(
+                            "mixed",
+                            "y",
+                            &[&plain("a"), &plain("b"), &plain("a")],
+                        ),
+                        &html("b"),
+                    ],
+                ),
+            ),
+        ] {
+            assert_ne!(hash(&real), hash(&forged), "{forged}");
+        }
+        // Copies can be encoded in another way
+        let lines = encoded("utf-8", "quoted-printable", "a=0D=0Ab");
+        for copy in [
+            encoded("UTF-8", "quoted-printable", "a=0Ab"),
+            encoded("utf-8", "base64", "YQpiCg=="),
+        ] {
+            assert_eq!(hash(&lines), hash(&copy));
+        }
+    }
+
+    #[test]
     fn emails_are_read_as_text() {
         let email = parse_text(
             "From: =?utf-8?q?Zo=C3=AB?= <Zoe@Example.com>\n\
@@ -896,7 +1000,10 @@ mod tests {
         assert_eq!(email.from.name.as_deref(), Some("Zoë"));
         assert_eq!(email.subject.as_deref(), Some("Café plans"));
         assert_eq!(email.references, ["1@example.com", "0@example.com"]);
-        assert_eq!(email.body, "Hi there,\n\nsee this (https://example.com/x)");
+        assert_eq!(
+            email.body,
+            "Hi **there**,\n\nsee [this](https://example.com/x)"
+        );
         assert_eq!(
             email.metadata["attachments"],
             json!([{
@@ -1012,6 +1119,30 @@ mod tests {
              one\u{0}\u{200b} \n\n\n\ntwo\n",
         );
         assert_eq!(email.body, "one\n\ntwo");
+        // Some HTML only says in it how to read it
+        for (charset, meta, body) in [
+            ("", "<META CHARSET=ISO-8859-1>", "caf\u{e9}"),
+            ("", "<meta charset=utf-16>", "caf\u{fffd}"),
+            (
+                "",
+                "<meta content='text/html; charset=windows-1251'>",
+                "caf\u{439}",
+            ),
+            (
+                "; charset=windows-1251",
+                "<meta charset=latin1>",
+                "caf\u{439}",
+            ),
+            ("", "", "caf\u{fffd}"),
+        ] {
+            let head = format!("Content-Type: text/html{charset}\n\n{meta}caf");
+            let raw = [head.as_bytes(), b"\xe9\n"].concat();
+            assert_eq!(parse(&raw, false, None).body, body, "{meta}");
+        }
+        // But not if it is UTF-8 that is cut off in a character
+        let html = "Content-Type: text/html\n\n<meta charset=latin1>\u{e9}";
+        let raw = [html.as_bytes(), b"\xc3"].concat();
+        assert!(parse(&raw, true, None).body.starts_with("\u{e9}\u{fffd}"));
         let stored = json!(email.metadata).to_string();
         assert!(!stored.contains("\\u0000"), "{stored}");
     }
@@ -1044,10 +1175,59 @@ mod tests {
         };
         assert!(html(1).body.contains(&"c".repeat(200)));
         let email = html(100);
+        // The first ones still get what is left
+        assert!(email.body.starts_with("[a](https://a.b/ccc"));
         assert!(email.body.ends_with("a (a.b)"), "{}", email.body);
+        assert!(email.body.len() > MAX_BODY_CHARS - 250);
         assert!(email.metadata.get("truncated").is_none());
         assert_eq!(clean_line("abcd", 4), "abcd");
         assert_eq!(clean_line("abcde", 4), "abc…");
+    }
+
+    #[test]
+    fn plain_text_is_used_if_html_does_not_fit() {
+        let read = |plain: &str, html: &str| {
+            let email = parse_text(&format!(
+                "From: a@b.c\nMIME-Version: 1.0\n\
+                 Content-Type: multipart/alternative; boundary=b\n\n\
+                 --b\nContent-Type: text/plain\n\n{plain}\n\
+                 --b\nContent-Type: text/html\n\n{html}\n--b--\n"
+            ));
+            (
+                email.body.replace(MISSING_TEXT, ""),
+                email.metadata.contains_key("truncated"),
+            )
+        };
+        let long = "<b>a</b> b ".repeat(3_000);
+        let plain = "a b ".repeat(2_000);
+        assert_eq!(read(&plain, &long), (plain.trim().into(), false));
+        // These don't have the text
+        for plain in ["", " ", "Open the HTML version"] {
+            let (body, is_cut_off) = read(plain, &long);
+            assert!(body.starts_with("**a** b **a**") && is_cut_off);
+        }
+        assert_eq!(read("a", "<b>b</b>"), ("**b**".into(), false));
+        // Nor do these, or only what links and images without text become
+        for html in [
+            "<img src=x>",
+            "<a href='https://a.b'><img src=x></a><a href='//a.b'></a>",
+            "<p>&zwnj;</p><img src=x>",
+        ] {
+            assert_eq!(read("a", html), ("a".into(), false));
+        }
+        let (body, _) = read("", "<a href='https://a.b'></a>");
+        assert_eq!(body, "[link](https://a.b/)");
+        // Nor if only the start of it was read
+        let raw = "From: a@b.c\nMIME-Version: 1.0\n\
+                   Content-Type: multipart/alternative; boundary=b\n\n\
+                   --b\nContent-Type: text/plain\n\nHi, see a.b\n\
+                   --b\nContent-Type: text/html\n\n<p>Hi,<img src='data:";
+        let body = parse(raw.as_bytes(), true, None).body;
+        assert_eq!(body, format!("Hi, see a.b{MISSING_TEXT}"));
+        // Links are only short if there is no room for them
+        let link = format!("<a href='mailto:{}@b.c'>a</a>", "x".repeat(99));
+        let (body, is_cut_off) = read("", &format!("{link}<p hidden>b"));
+        assert!(body.contains("xxx") && is_cut_off);
     }
 
     #[test]
@@ -1058,22 +1238,19 @@ mod tests {
         let raw = b"From: a@b.c\r\n\r\na www.bank.example";
         assert_eq!(parse(raw, false, None).body, "a www.bank.example");
         assert_eq!(parse(raw, true, None).body, format!("a{MISSING_TEXT}"));
-        // Nor does the text of one stay without where it leads
-        let link = "https://bank.example log in (https://evil.example/)";
-        for (count, before) in (0..80).flat_map(|it| [(it, ""), (it, "x.y")]) {
-            let start = "a".repeat(MAX_BODY_CHARS - count);
-            let body = parse_text(&format!(
-                "From: a@b.c\nContent-Type: text/html\n\n{start} \
-                 <a href='//a.b'>c</a>{before}<a href='https://evil.example/'>\
-                 https://bank.example log in</a>{}",
-                "b".repeat(99)
-            ))
-            .body;
-            let body = body.strip_suffix(MISSING_TEXT).unwrap();
-            assert_eq!(body.contains("bank"), body.contains(link), "{body}");
-            assert_eq!(body.contains('c'), body.contains("c (//a.b)"));
-            assert_eq!(body.contains("evil"), body.contains(link));
+        for html in [
+            "a <s>bank.example.co",
+            "a <s>bank.example</",
+            "a bank.example<b>.co</b>",
+            "a <a href='//b.c'>bank.example</a>",
+        ] {
+            let raw = format!("From: a@b.c\nContent-Type: text/html\n\n{html}");
+            let body = parse(raw.as_bytes(), true, None).body;
+            assert_eq!(body, format!("a{MISSING_TEXT}"));
         }
+        let raw = b"Content-Type: text/html\n\n<pre><code>a\nb bank.example.co";
+        let body = parse(raw, true, None).body;
+        assert_eq!(body, format!("```\na\nb\n```{MISSING_TEXT}"));
     }
 
     #[test]
@@ -1231,6 +1408,39 @@ mod tests {
             ),
         ] {
             let (start, _) = known_quote(body, &others).unwrap();
+            assert_eq!(body[..start].trim_end(), visible);
+        }
+        // Some clients only quote the text, and some all of its HTML
+        let html = |html: &str| {
+            let head = "From: a@b.c\nContent-Type: text/html\n\n";
+            parse_text(&format!("{head}{html}")).body
+        };
+        let text = "<p>*The* <b>price</b> is:</p><ul><li><a href='https://a.b/'>\
+                    500</a></ul>";
+        let other = [html(text)];
+        for (body, visible) in [
+            (
+                html(&format!(
+                    "<div>Ok</div><div class=gmail_quote><div>On 1 Dec 2026, \
+                     Alice wrote:<br></div><blockquote>{text}</blockquote></div>"
+                )),
+                "Ok\nOn 1 Dec 2026, Alice wrote:",
+            ),
+            (
+                html(&format!(
+                    "<p>Ok<div style='border-top:solid'><p><b>From:</b> A<br>\
+                     <b>Sent:</b> Monday<br><b>To:</b> B<br><b>Subject:</b> \
+                     Cost</p></div>{text}"
+                )),
+                "Ok\n\n**From:** A\n**Sent:** Monday\n**To:** B\n\
+                 **Subject:** Cost",
+            ),
+            (
+                "Ok\n> \\*The\\* price is:\n> - [500](https://a.b/)".into(),
+                "Ok",
+            ),
+        ] {
+            let (start, _) = known_quote(&body, &other).unwrap();
             assert_eq!(body[..start].trim_end(), visible);
         }
         for body in [
