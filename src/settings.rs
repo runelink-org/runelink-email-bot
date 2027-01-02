@@ -229,6 +229,17 @@ impl Settings {
                 ),
             }
         }
+        let places = self.accounts.iter().filter_map(|it| {
+            before
+                .accounts
+                .iter()
+                .position(|old| old.address == it.address)
+        });
+        if !places.is_sorted() {
+            let order = self.accounts.iter().map(|it| &*it.address);
+            let order = order.collect::<Vec<_>>().join("`, `");
+            changes.push(format!("The order is now `{order}`"));
+        }
         changes.extend(changed_values(before, self));
         changes
     }
@@ -243,6 +254,17 @@ impl Settings {
 
     fn find(&self, address: &str) -> Option<&AccountSettings> {
         self.accounts.iter().find(|it| it.address == address)
+    }
+}
+
+/// Sort the items that have a rank, while the others stay where they are.
+pub fn reorder<T: Clone>(items: &mut [T], rank: impl Fn(&T) -> Option<usize>) {
+    let has_rank = |item: &&T| rank(item).is_some();
+    let mut ranked = items.iter().filter(has_rank).cloned().collect::<Vec<_>>();
+    ranked.sort_by_key(&rank);
+    let places = items.iter_mut().filter(|item| rank(item).is_some());
+    for (place, item) in places.zip(ranked) {
+        *place = item;
     }
 }
 
@@ -378,6 +400,31 @@ mod tests {
             ]
         );
         assert_eq!(now.added_since(&before).collect::<Vec<_>>(), ["new@b.c"]);
+    }
+
+    #[test]
+    fn accounts_without_a_place_stay_where_they_are() {
+        let mut before = Settings::default();
+        for address in ["a@b.c", "no-forum@b.c", "d@b.c", "e@b.c"] {
+            before.add(address).unwrap();
+        }
+        let mut now = before.clone();
+        let order = ["e@b.c", "unknown@b.c", "a@b.c", "d@b.c"];
+        reorder(&mut now.accounts, |account| {
+            order.iter().position(|it| *it == account.address)
+        });
+        assert_eq!(
+            now.changes_since(&before),
+            ["The order is now `e@b.c`, `no-forum@b.c`, `a@b.c`, `d@b.c`"]
+        );
+        // Others that come and go don't change the order
+        let mut other = before.clone();
+        other.remove("a@b.c").unwrap();
+        other.add("a@b.c").unwrap();
+        other.remove("d@b.c").unwrap();
+        other.remove("e@b.c").unwrap();
+        before.remove("a@b.c").unwrap();
+        assert_eq!(other.changes_since(&before).len(), 3);
     }
 
     #[test]
