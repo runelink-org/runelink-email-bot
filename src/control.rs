@@ -436,7 +436,7 @@ impl Control {
                 let was_wrong = self.problem.take().is_some();
                 let changes = self.describe_changes(&before, was_wrong);
                 let is_first = self.read_version.is_none();
-                (!is_first).then_some(Ok(changes))
+                changes.filter(|_| !is_first).map(Ok)
             }
             Err(problem) => {
                 log::error!("The settings can't be used: {problem}");
@@ -499,7 +499,11 @@ impl Control {
         Ok(())
     }
 
-    fn describe_changes(&self, before: &Settings, was_wrong: bool) -> String {
+    fn describe_changes(
+        &self,
+        before: &Settings,
+        was_wrong: bool,
+    ) -> Option<String> {
         let mut changes = self.settings.changes_since(before);
         for address in self.settings.added_since(before) {
             if let Ok(None) = self.credentials.mailbox(address) {
@@ -513,12 +517,12 @@ impl Control {
         let start = match (was_wrong, changes.is_empty()) {
             (true, true) => "The settings work again",
             (true, false) => "The settings work again, with these changes:",
-            (false, true) => "The settings are the same as before",
+            (false, true) => return None,
             (false, false) => "The settings changed:",
         };
         let changes = changes.iter().map(|change| format!("\n- {change}"));
         let gap = if changes.len() > 0 { "\n" } else { "" };
-        format!("{start}{gap}{}", changes.collect::<String>())
+        Some(format!("{start}{gap}{}", changes.collect::<String>()))
     }
 
     /// Start, stop, and restart accounts, so that those in the settings run.
